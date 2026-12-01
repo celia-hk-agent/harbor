@@ -1,0 +1,25 @@
+name: mobilegym-api
+version: 0.1.0
+description: Native Hermes tools for a MobileGym simulated phone over its HTTP API.
+author: MobileGym
+provides_tools:
+  - mobilegym_system_info
+  - mobilegym_notifications_list
+  - mobilegym_notifications_markRead
+  - mobilegym_notifications_dismiss
+  - mobilegym_wechat_contacts_list
+  - mobilegym_wechat_chats_list
+  - mobilegym_wechat_messages_list
+  - mobilegym_wechat_messages_send
+  - mobilegym_wechat_moments_list
+  - mobilegym_wechat_moments_post
+  - mobilegym_wechat_moments_like
+  - mobilegym_wechat_moments_comment
+  - mobilegym_email_messages_list
+  - mobilegym_email_messages_get
+  - mobilegym_email_messages_reply
+  - mobilegym_agent_proposals_submit
+  - mobilegym_agent_proposals_list
+  - mobilegym_agent_proposals_get
+  - mobilegym_agent_results_submit
+  - mobilegym_agent_results_list
