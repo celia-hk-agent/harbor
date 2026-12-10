@@ -101,13 +101,13 @@ previously verified N2A Harbor fork and remain opt-in unless noted.
 | `agents/terminus_2/terminus_2.py` | Explicit stateless Responses option forwarded to Chat, default chaining preserved | `terminus_2/test_response_chaining.py` |
 | `llms/chat.py` | Omit previous_response_id when chaining is disabled and retain full local history | `llms/test_chat.py`, `llms/test_lite_llm.py` |
 | `utils/cumulative_usage.py` | Retain per-field and per-model cumulative baselines through gaps, preserve cost-basis semantics | `utils/test_cumulative_usage.py`, `test_usage_gaps.py` |
-| `agents/installed/base.py` | Public cumulative native usage collection without advancing CLI resume accounting | `test_interaction_usage.py` |
+| `agents/installed/base.py` | Public cumulative native usage collection and live session-log directory without advancing CLI resume accounting | `test_interaction_usage.py` |
 | `agents/protocols/acp.py` | Public resident-session binding and failed-start cleanup | `test_persistent_acp.py` |
 | `agents/installed/hermes.py` | Native provider configuration, preinstalled/finite/persistent modes, correlated receipts, current-turn usage deltas | `test_hermes_cli.py`, `test_hermes_mcp.py`, `test_interaction.py`, `test_hermes_session.py` |
 | `agents/installed/hermes_session.py` | Container-side single native connection, safe checkpoints, no replay after failure | `test_hermes_session.py`, `test_hermes_checkpoint.py` |
-| `agents/installed/persistent_acp.py` | Resident ACP transport, response correlation, fencing, session export | `test_persistent_acp.py` |
+| `agents/installed/persistent_acp.py` | Resident ACP transport, response correlation, fencing, fresh non-mounted transcript snapshots and session export | `test_persistent_acp.py`, `test_acp_artifact_sync.py` |
 | `agents/installed/acp_session.py` | Container-side ACP connection and serial input admission | `test_persistent_acp.py` |
-| `agents/installed/codex.py` | Exact ACP installer reuse and opt-in resident run/resume | `test_persistent_acp.py`, ordinary Terminal-Bench run |
+| `agents/installed/codex.py` | Exact ACP installer reuse, actual ACP log directory, opt-in resident run/resume | `test_persistent_acp.py`, `test_acp_artifact_sync.py`, real N2A tool smoke |
 | `agents/installed/claude_code.py` | Exact ACP installer reuse and opt-in resident run/resume | `test_persistent_acp.py` |
 | `agents/installed/openclaw.py` | Native resident ACP entrypoints, cached install probe, Node 24 runtime, provider-local model IDs | `test_openclaw.py`, `test_openclaw_interaction.py`, `test_persistent_acp.py` |
 | `agents/installed/openclaw_acp.py` | Gateway and ACP bridge lifecycle | `test_openclaw_interaction.py` |
@@ -126,7 +126,8 @@ previously verified N2A Harbor fork and remain opt-in unless noted.
 Test additions are `agents/installed/test_hermes_checkpoint.py`,
 `test_hermes_session.py`, `test_openclaw_interaction.py`, `test_persistent_acp.py`,
 `test_interaction_usage.py`, `test_interaction.py`, `trial/test_scenario.py`,
-`trial/test_scenario_upstream.py`, and `utils/test_private_exec.py`.
+`trial/test_scenario_upstream.py`, `test_acp_artifact_sync.py`,
+`utils/test_cumulative_usage.py`, and `utils/test_private_exec.py`.
 `test_single_step_trial.py` patches the moved verifier helper at its new owner;
 its assertions remain unchanged. The Hermes helper source is captured by a
 session fixture before upstream's per-test environment isolation removes runtime
@@ -150,8 +151,8 @@ export UV_PYTHON=/Users/jlyang/.local/share/uv/python/cpython-3.12-macos-aarch64
 export PATH="$PWD/.audit/uv-tool/bin:$PATH"
 .audit/uv-tool/bin/uv sync --frozen --dev
 .audit/uv-tool/bin/uv run --frozen pytest tests/unit/
-.audit/uv-tool/bin/uv run --frozen ruff check --fix .
-.audit/uv-tool/bin/uv run --frozen ruff format .
+.audit/uv-tool/bin/uv run --frozen ruff check .
+.audit/uv-tool/bin/uv run --frozen ruff format --check .
 .audit/uv-tool/bin/uv run --frozen ty check
 ```
 
@@ -161,8 +162,9 @@ checked-out public Hermes SDK is fixed to
 `ca069e12239a2c8d13887ac9f983557d00bdcfd2` and selected with
 `HARBOR_TEST_HERMES_SOURCE` before pytest starts.
 
-The exact fork CI commands passed **881 tests**, with one Linux-only native
-watcher test skipped on macOS. The 69 added upgrade cases cover reserved UUIDs
+At source `3818119e`, the exact fork CI commands passed **893 tests**, with one
+Linux-only native watcher test skipped on macOS. [GitHub CI](https://github.com/celia-hk-agent/harbor/actions/runs/48497306997)
+passed **894 tests** on Linux/Python 3.12. The 69 earlier upgrade cases cover reserved UUIDs
 for all three Trial classes, grading overrides, sleep-aware/zero deadlines,
 two-turn recording and failure with viewer reads, mounted/non-mounted final
 logs with live streaming disabled, per-turn web policy, usage deltas, pricing
@@ -179,16 +181,14 @@ bypassing the macOS system proxy passed both cases, without changing upstream
 source or assertions. The first full-run failure list remains the comparison
 baseline. The old 0.24 failure list is not used for this upgrade.
 
-The corrected candidate full run collected **18948 items: 18584 passed, 13 failed,
-353 skipped**. Its failed node IDs exactly match all 13 unchanged-official
-baseline failures, with no additional failed node. The two final native
-OpenClaw JSONL cases and missing-summary collector repair were added after that
-full collection; the 757-pass focused run covered that repair and 53 upgrade
-regressions. Full results and the exact comparison are saved in
-`.audit/final-pytest-summary.json` and `.audit/upstream-upgrade-result.json`.
-The later gap-accounting and response-chaining repairs below are covered by the
-expanded 881-pass focused run, including all their affected wrapper/LLM tests;
-the recorded full run predates those repairs.
+The later full candidate run at `27fbb0c2` collected **18966 items: 18602 passed,
+13 failed, 353 skipped**. Every official test remained collected, and the failed
+node IDs exactly match the unchanged-official baseline, with no additional
+failure. This full run includes gap accounting and stateless Responses repairs.
+Its exact comparison is `.audit/final-full-baseline-comparison.json`. It predates
+12 later native transcript layout/snapshot regression cases; those changes have
+the final 893-test focused run and real Codex/OpenClaw tool smokes. The full run
+is not relabeled as a run of the final source commit.
 
 Both full-project type checks report the same **30 diagnostics**: 29 unresolved
 optional imports (Fabric 13, harbor_atif2otel 2, Mosaic 4, Sky 1, Smol 4,
@@ -328,3 +328,25 @@ containers and output directories. Existing Studio services were not restarted.
 
 This is compatibility acceptance of one task, not an agent quality or
 performance benchmark.
+
+
+## Final native transcript boundary
+
+Persistent ACP writes the verified ready session ID and worker PID to its host
+metadata before the first turn. Codex reads the actual ACP home session tree.
+For non-mounted environments, each collection downloads into a fresh snapshot
+and removes cached JSONL absent from that successful snapshot before conversion.
+Mounted source trees are read in place and are never deleted or copied onto
+themselves. An empty source means unknown usage, not a replay of the prior host
+transcript. Recovery preserves cumulative baselines and marks the observation
+gap. Regression tests use minimal synthetic native JSONL, with real converters;
+raw experiment transcripts remain ignored.
+
+Final independent-wheel, official task, original N2A 7/7, dynamic scenario and
+real engine results are recorded by actual commit in the
+[workspace upgrade verification](https://github.com/celia-hk-agent/n2a-workspace/blob/codex/upstream-harbor-integration/verification/HARBOR_028.md).
+Claude's real 0.28 acceptance remains unverified after two Sonnet timeouts; its
+old 0.24 success is not substituted. Codex/OpenClaw real native and same-turn
+phone-tool smokes passed at 3801, with final snapshot changes independently
+verified before publication. The integration upgrade PR stays separate from the
+stable structural combination.
