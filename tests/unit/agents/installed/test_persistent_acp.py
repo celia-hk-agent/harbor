@@ -74,6 +74,36 @@ async def test_close_attempts_agent_teardown_when_worker_stop_fails():
 
 
 @pytest.mark.asyncio
+async def test_session_reports_current_turn_usage_from_native_cumulative_totals(
+    tmp_path,
+):
+    snapshots = iter([(10, 2, 0.1), (25, 7, 0.3)])
+
+    def populate(context):
+        context.n_input_tokens, context.n_output_tokens, context.cost_usd = next(
+            snapshots
+        )
+
+    agent = SimpleNamespace(logs_dir=tmp_path, populate_context_post_run=populate)
+    environment = AsyncMock()
+    session = PersistentACP(agent, environment)
+    session.session_id = "one-session"
+    session.request = AsyncMock(
+        side_effect=[
+            {"id": "first", "sessionId": "one-session", "stopReason": "end_turn"},
+            {"id": "second", "sessionId": "one-session", "stopReason": "end_turn"},
+        ]
+    )
+    first, second = AgentContext(), AgentContext()
+    await session.run("first input", first)
+    await session.run("second input", second)
+    assert first.n_input_tokens == 10 and second.n_input_tokens == 15
+    assert first.n_output_tokens == 2 and second.n_output_tokens == 5
+    assert first.cost_usd + second.cost_usd == pytest.approx(0.3)
+    assert second.metadata["acp"]["sessionId"] == "one-session"
+
+
+@pytest.mark.asyncio
 async def test_failed_startup_keeps_original_error_if_cleanup_also_fails(
     tmp_path, monkeypatch
 ):

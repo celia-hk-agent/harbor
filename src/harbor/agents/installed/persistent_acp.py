@@ -8,7 +8,9 @@ import tempfile
 import uuid
 from pathlib import Path
 
+from harbor.models.agent.context import AgentContext, ModelUsage
 from harbor.utils.private_exec import private_exec
+from harbor.utils.trajectory_utils import load_model_usage_from_trajectory
 
 DIRECTORY = "/tmp/harbor-acp"
 
@@ -18,6 +20,7 @@ class PersistentACP:
         self.agent, self.environment = agent, environment
         self.session_id = None
         self.closed = False
+        self._usage_totals = AgentContext()
 
     async def upload(self, name, value):
         with tempfile.TemporaryDirectory() as temporary:
@@ -111,6 +114,48 @@ class PersistentACP:
 
     async def run(self, instruction, context):
         result = await self.request("prompt", text=instruction)
+        await self.environment.download_dir(
+            "/logs/agent/sessions", self.agent.logs_dir / "sessions"
+        )
+        cumulative = AgentContext()
+        self.agent.populate_context_post_run(cumulative)
+        cumulative.model_usage = load_model_usage_from_trajectory(
+            self.agent.logs_dir / "trajectory.json"
+        )
+
+        def delta(value, previous):
+            if value is None:
+                return None
+            return (
+                value - previous
+                if previous is not None and value >= previous
+                else value
+            )
+
+        for field in (
+            "n_input_tokens",
+            "n_cache_tokens",
+            "n_output_tokens",
+            "cost_usd",
+        ):
+            setattr(
+                context,
+                field,
+                delta(getattr(cumulative, field), getattr(self._usage_totals, field)),
+            )
+        if cumulative.model_usage is not None:
+            context.model_usage = {}
+            for name, usage in cumulative.model_usage.items():
+                previous = (self._usage_totals.model_usage or {}).get(
+                    name, ModelUsage()
+                )
+                context.model_usage[name] = ModelUsage.model_validate(
+                    {
+                        key: delta(value, getattr(previous, key))
+                        for key, value in usage.model_dump().items()
+                    }
+                )
+        self._usage_totals = cumulative
         context.metadata = {
             **(context.metadata or {}),
             "acp": {key: result[key] for key in ("id", "sessionId", "stopReason")},
