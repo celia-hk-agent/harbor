@@ -15,6 +15,14 @@ from harbor.utils.trajectory_utils import load_model_usage_from_trajectory
 DIRECTORY = "/tmp/harbor-acp"
 
 
+class ACPResultError(RuntimeError):
+    def __init__(self, result):
+        super().__init__(
+            "ACP turn failed: " + str(result.get("error") or result.get("stopReason"))
+        )
+        self.result = result
+
+
 class PersistentACP:
     def __init__(self, agent, environment):
         self.agent, self.environment = agent, environment
@@ -106,14 +114,30 @@ class PersistentACP:
         if result.get("id") != request_id or result.get("sessionId") != self.session_id:
             raise RuntimeError("ACP response belongs to a different input/session")
         if not result.get("ok"):
-            raise RuntimeError(
-                "ACP turn failed: "
-                + str(result.get("error") or result.get("stopReason"))
-            )
+            raise ACPResultError(result)
         return result
 
     async def run(self, instruction, context):
-        result = await self.request("prompt", text=instruction)
+        failure = None
+        try:
+            result = await self.request("prompt", text=instruction)
+        except ACPResultError as exc:
+            failure, result = exc, exc.result
+        try:
+            await self._populate_usage(context)
+        except Exception as exc:
+            if failure is not None:
+                failure.add_note(f"Usage collection also failed: {exc}")
+                raise failure from exc
+            raise
+        context.metadata = {
+            **(context.metadata or {}),
+            "acp": {key: result.get(key) for key in ("id", "sessionId", "stopReason")},
+        }
+        if failure is not None:
+            raise failure
+
+    async def _populate_usage(self, context):
         await self.environment.download_dir(
             "/logs/agent/sessions", self.agent.logs_dir / "sessions"
         )
@@ -156,10 +180,6 @@ class PersistentACP:
                     }
                 )
         self._usage_totals = cumulative
-        context.metadata = {
-            **(context.metadata or {}),
-            "acp": {key: result[key] for key in ("id", "sessionId", "stopReason")},
-        }
 
     async def close(self, aborted=False):
         if self.closed:

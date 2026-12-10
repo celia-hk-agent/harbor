@@ -128,9 +128,14 @@ async def test_failed_startup_keeps_original_error_if_cleanup_also_fails(
         {"ok": False, "stopReason": "max_tokens"},
     ],
 )
-async def test_rejects_unrelated_or_incomplete_receipt(change):
+async def test_rejects_unrelated_or_incomplete_receipt(change, tmp_path):
     environment = AsyncMock()
-    session = PersistentACP(SimpleNamespace(), environment)
+    session = PersistentACP(
+        SimpleNamespace(
+            logs_dir=tmp_path, populate_context_post_run=lambda context: None
+        ),
+        environment,
+    )
     session.session_id = "session"
 
     async def upload(name, value):
@@ -312,3 +317,37 @@ def test_exact_npm_cache_checks_version_and_resolved_binary(
         check=True,
     )
     assert marker.exists() is install_expected
+
+
+@pytest.mark.asyncio
+async def test_failed_correlated_receipt_keeps_usage_without_double_counting(tmp_path):
+    from harbor.agents.installed.persistent_acp import ACPResultError
+
+    snapshots = iter([10, 18])
+
+    def populate(context):
+        context.n_input_tokens = next(snapshots)
+
+    session = PersistentACP(
+        SimpleNamespace(logs_dir=tmp_path, populate_context_post_run=populate),
+        AsyncMock(),
+    )
+    session.request = AsyncMock(
+        side_effect=[
+            {"id": "first", "sessionId": "one-session", "stopReason": "end_turn"},
+            ACPResultError(
+                {
+                    "id": "second",
+                    "sessionId": "one-session",
+                    "ok": False,
+                    "stopReason": "max_tokens",
+                }
+            ),
+        ]
+    )
+    first, failed = AgentContext(), AgentContext()
+    await session.run("first", first)
+    with pytest.raises(ACPResultError, match="max_tokens"):
+        await session.run("second", failed)
+    assert first.n_input_tokens == 10 and failed.n_input_tokens == 8
+    assert failed.metadata["acp"]["id"] == "second"
