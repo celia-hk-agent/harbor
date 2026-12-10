@@ -6,7 +6,12 @@ from harbor.models.agent.rollout_detail import RolloutDetail
 
 
 class Chat:
-    def __init__(self, model: BaseLLM, interleaved_thinking: bool = False):
+    def __init__(
+        self,
+        model: BaseLLM,
+        interleaved_thinking: bool = False,
+        use_response_chaining: bool = True,
+    ):
         self._model = model
         self._messages = []
         self._cumulative_input_tokens = 0
@@ -19,6 +24,7 @@ class Chat:
         self._extra_list: list[dict[str, Any]] = []
         self._interleaved_thinking = interleaved_thinking
         self._last_response_id: str | None = None
+        self._use_response_chaining = use_response_chaining
 
     @property
     def total_input_tokens(self) -> int:
@@ -86,16 +92,23 @@ class Chat:
         logging_path: Path | None = None,
         **kwargs,
     ) -> LLMResponse:
+        chain = (
+            {"previous_response_id": self._last_response_id}
+            if self._use_response_chaining
+            else {}
+        )
+        if not self._use_response_chaining:
+            kwargs.pop("previous_response_id", None)
         llm_response: LLMResponse = await self._model.call(
             prompt=prompt,
             message_history=self._messages,
             logging_path=logging_path,
-            previous_response_id=self._last_response_id,
+            **chain,
             **kwargs,
         )
 
         # Track response chain for Responses API
-        if llm_response.response_id is not None:
+        if self._use_response_chaining and llm_response.response_id is not None:
             self._last_response_id = llm_response.response_id
 
         # Get token usage and cost from the LLM response

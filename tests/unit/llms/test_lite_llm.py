@@ -737,3 +737,36 @@ async def test_explicit_format_wins_over_native_call_routing(
     assert extra_body["model"] == "wrong-model"
     assert llm._model_name == requested
     assert ("input" in captured) == (model_api_format == "openai_responses")
+
+
+@pytest.mark.parametrize("chaining", [True, False])
+async def test_chat_response_chaining_can_send_full_history_to_stateless_endpoint(
+    monkeypatch, chaining
+):
+    from harbor.llms.chat import Chat
+
+    requests = []
+
+    async def responses(**kwargs):
+        requests.append(kwargs)
+        return _make_responses_api_response(
+            text="first answer" if len(requests) == 1 else "second answer",
+            response_id=f"resp_{len(requests)}",
+        )
+
+    monkeypatch.setattr("litellm.aresponses", responses)
+    model = LiteLLM(model_name="fake-provider/fake-model", use_responses_api=True)
+    chat = Chat(model, use_response_chaining=chaining)
+    await chat.chat("first prompt")
+    await chat.chat("second prompt")
+    if chaining:
+        assert requests[1]["previous_response_id"] == "resp_1"
+        assert requests[1]["input"] == "second prompt"
+    else:
+        assert "previous_response_id" not in requests[1]
+        assert requests[1]["input"] == [
+            {"role": "user", "content": "first prompt"},
+            {"role": "assistant", "content": "first answer"},
+            {"role": "user", "content": "second prompt"},
+        ]
+    assert "store" not in requests[0] and "store" not in requests[1]

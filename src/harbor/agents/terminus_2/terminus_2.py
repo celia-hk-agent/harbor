@@ -173,6 +173,10 @@ class Terminus2Options(AgentOptions):
         default=False,
         description="Use the OpenAI Responses API.",
     )
+    use_response_chaining: bool = Field(
+        default=True,
+        description="Reuse Responses API response IDs. Disable for ZDR or stateless endpoints to send full history.",
+    )
     llm_backend: LLMBackend | str = Field(
         default=LLMBackend.LITELLM,
         description="LLM backend (litellm or tinker).",
@@ -355,6 +359,7 @@ class Terminus2(BaseAgent):
         interleaved_thinking: bool = False,
         suppress_max_turns_warning: bool = False,
         use_responses_api: bool = False,
+        use_response_chaining: bool = True,
         llm_backend: LLMBackend | str = LLMBackend.LITELLM,
         llm_kwargs: dict[str, Any] | None = None,
         llm_call_kwargs: dict[str, Any] | None = None,
@@ -445,6 +450,7 @@ class Terminus2(BaseAgent):
             interleaved_thinking=interleaved_thinking,
             suppress_max_turns_warning=suppress_max_turns_warning,
             use_responses_api=use_responses_api,
+            use_response_chaining=use_response_chaining,
             llm_backend=llm_backend,
             llm_kwargs=llm_kwargs,
             llm_call_kwargs=llm_call_kwargs,
@@ -1788,7 +1794,9 @@ so ask everything you need to know."""
     ) -> None:
         self._reset_per_run_state()
         self._chat = Chat(
-            self._llm, interleaved_thinking=self.options.interleaved_thinking
+            self._llm,
+            interleaved_thinking=self.options.interleaved_thinking,
+            use_response_chaining=self.options.use_response_chaining,
         )
         self._context = context
 
