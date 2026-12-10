@@ -1,5 +1,6 @@
 import json
 import shlex
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Annotated, Any, override
@@ -12,6 +13,7 @@ from harbor.agents.installed.base import (
     BaseInstalledAgent,
     with_prompt_template,
 )
+from harbor.agents.installed.hermes_session import READY_TIMEOUT_SEC
 from harbor.agents.options import Cli, InstalledAgentOptions
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
@@ -25,7 +27,6 @@ from harbor.models.trajectories import (
     ToolCall,
     Trajectory,
 )
-
 
 # Hermes native provider routing.
 # Maps Harbor provider prefix → (hermes --provider CLI flag, env var names).
@@ -44,7 +45,45 @@ _NATIVE_PROVIDERS: dict[str, tuple[str | None, list[str]]] = {
 }
 
 
+class NativeTurnError(RuntimeError):
+    """Native failure whose receipt identifies a settled turn boundary."""
+
+    def __init__(self, message: str, *, native_settled: bool):
+        super().__init__(message)
+        self.native_settled = native_settled
+
+
 class HermesOptions(InstalledAgentOptions):
+    persistent: bool = Field(
+        default=False,
+        description="Reuse a native Hermes connection; interaction driver must own start/close lifecycle.",
+    )
+    runtime_python: str = Field(
+        default="python",
+        description="Container Python interpreter with Hermes installed (persistent mode).",
+    )
+    ignore_rules: bool = Field(
+        default=False, description="Disable ambient workspace rules and memory loading."
+    )
+    preinstalled: bool = Field(
+        default=False, description="Use and verify the image's existing Hermes CLI."
+    )
+    config_overrides: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Native Hermes configuration merged over generated defaults.",
+    )
+    private_env: bool = Field(
+        default=False,
+        description="Transfer runtime environment through a private file instead of exec argv.",
+    )
+    process_group_file: str | None = Field(
+        default=None,
+        description="Record the private execution process group for cancellation.",
+    )
+    oneshot: bool = Field(
+        default=False,
+        description="Use native finite CLI turns with a structured usage report.",
+    )
     toolsets: Annotated[str | None, Cli("--toolsets")] = Field(
         default=None, description="Comma-separated Hermes toolsets."
     )
@@ -106,10 +145,15 @@ class Hermes(BaseInstalledAgent):
 
     @override
     def get_version_command(self) -> str | None:
-        return 'export PATH="$HOME/.local/bin:$PATH"; hermes version'
+        return 'export PATH="$HOME/.local/bin:$PATH"; hermes --version'
 
     @override
     async def install(self, environment: BaseEnvironment) -> None:
+        if self.options.preinstalled:
+            await self.exec_as_agent(
+                environment, command=self.get_version_command() or "hermes version"
+            )
+            return
         await self.ensure_system_dependencies(
             environment, ("curl", "git", "ripgrep", "xz")
         )
@@ -122,7 +166,7 @@ class Hermes(BaseInstalledAgent):
                 'export PATH="$HOME/.local/bin:$PATH" && '
                 'export HERMES_HOME="${HERMES_HOME:-/tmp/hermes}" && '
                 'mkdir -p "$HERMES_HOME" "$HERMES_HOME/sessions" "$HERMES_HOME/skills" "$HERMES_HOME/memories" && '
-                "hermes version"
+                "hermes --version"
             ),
         )
 
@@ -422,6 +466,177 @@ class Hermes(BaseInstalledAgent):
 
         self._last_run_was_resume = self._resume
 
+        if self.options.persistent:
+            await self._run_persistent(instruction, environment, context)
+            return
+
+        env, cli_model, hermes_provider_flag = self._runtime_settings()
+        config_yaml = self.configuration(cli_model)
+
+        # Pass instruction via env var (safe from shell escaping issues)
+        env["HARBOR_INSTRUCTION"] = instruction
+
+        if self.options.oneshot:
+            await self.exec_as_agent(
+                environment,
+                command="rm -f /logs/agent/hermes-usage.json",
+                timeout_sec=10,
+            )
+
+        # Write config.yaml
+        await self.exec_as_agent(
+            environment,
+            command=(
+                "mkdir -p /tmp/hermes && "
+                f"cat > /tmp/hermes/config.yaml << 'EOF'\n{config_yaml}EOF"
+            ),
+            timeout_sec=10,
+        )
+
+        # Append MCP server config
+        mcp_command = self._build_register_mcp_servers_command()
+        if mcp_command:
+            await self.exec_as_agent(environment, command=mcp_command, timeout_sec=10)
+
+        # Copy skills
+        skills_command = self._build_register_skills_command()
+        if skills_command:
+            await self.exec_as_agent(
+                environment, command=skills_command, timeout_sec=10
+            )
+
+        # Build hermes CLI command with flags.
+        # hermes uses argparse subcommands; "chat" is the agent loop.
+        # --yolo bypasses interactive tool-approval prompts.
+        cli_parts = [
+            'export PATH="$HOME/.local/bin:$PATH"',
+            'hermes --yolo -z "$HARBOR_INSTRUCTION"'
+            if self.options.oneshot
+            else "hermes --yolo chat",
+        ]
+        if self._resume:
+            native_session_id = getattr(self, "_native_session_id", None)
+            if native_session_id is None and self._version_was_pinned:
+                raise RuntimeError(
+                    "Cannot resume the pinned Hermes version because the previous "
+                    "run did not export a native session ID."
+                )
+            cli_parts.extend(["--resume", shlex.quote(native_session_id or "latest")])
+        if self.options.oneshot:
+            cli_parts.extend(["--usage-file", "/logs/agent/hermes-usage.json"])
+        else:
+            cli_parts.extend(['-q "$HARBOR_INSTRUCTION"', "-Q"])
+        cli_parts.append(f"--model {shlex.quote(cli_model)}")
+        if hermes_provider_flag:
+            cli_parts.append(f"--provider {shlex.quote(hermes_provider_flag)}")
+        if self.options.toolsets:
+            cli_parts.append(f"--toolsets {shlex.quote(str(self.options.toolsets))}")
+        if self.options.ignore_rules:
+            cli_parts.append("--ignore-rules")
+
+        run_cmd = (
+            f"{cli_parts[0]} && "
+            f"{' '.join(cli_parts[1:])} "
+            "2>&1 | stdbuf -oL tee /logs/agent/hermes.txt"
+        )
+
+        try:
+            if self.options.private_env:
+                from harbor.utils.private_exec import private_exec
+
+                result = await private_exec(
+                    environment, run_cmd, env, pidfile=self.options.process_group_file
+                )
+                if result.return_code != 0:
+                    from harbor.agents.installed.base import NonZeroAgentExitCodeError
+
+                    raise NonZeroAgentExitCodeError(
+                        f"Hermes exited with code {result.return_code}; inspect hermes.txt"
+                    )
+            else:
+                await self.exec_as_agent(
+                    environment, command="set -o pipefail; " + run_cmd, env=env
+                )
+        finally:
+            try:
+                if self.options.oneshot:
+                    usage_result = await environment.exec(
+                        command="cat /logs/agent/hermes-usage.json", timeout_sec=10
+                    )
+                    usage = json.loads(usage_result.stdout or "{}")
+                    native_id = usage.get("session_id")
+                    if isinstance(native_id, str) and native_id:
+                        self._native_session_id = native_id
+                    # Native session counters are cumulative across resumed turns,
+                    # even though the usage file is emitted once per invocation.
+                    previous = getattr(self, "_native_usage_totals", {})
+                    same_session = previous.get("session_id") == native_id
+                    for field, key in (
+                        ("n_input_tokens", "input_tokens"),
+                        ("n_output_tokens", "output_tokens"),
+                        ("n_cache_tokens", "cache_read_tokens"),
+                        ("cost_usd", "estimated_cost_usd"),
+                    ):
+                        value = usage.get(key)
+                        prior = previous.get(key) if same_session else None
+                        if value is not None:
+                            # A restarted/compacted native session may reset counters.
+                            if prior is not None and value >= prior:
+                                value -= prior
+                            setattr(context, field, value)
+                    if native_id:
+                        self._native_usage_totals = usage
+                session_filter = (
+                    "--session-id " + shlex.quote(self._native_session_id)
+                    if self.options.oneshot
+                    and getattr(self, "_native_session_id", None)
+                    else "--source oneshot"
+                )
+                export_result = await self.exec_as_agent(
+                    environment,
+                    command=(
+                        'export PATH="$HOME/.local/bin:$PATH" && '
+                        # hermes stores `chat -q` runs under source "oneshot" since
+                        # 2026-09 (older releases: "cli"); the wrong filter writes an
+                        # empty file and drops the ATIF trajectory and token counts.
+                        # Either filter keeps subagent sessions (source "tool") out.
+                        "(hermes sessions export /logs/agent/hermes-session.jsonl "
+                        f"{session_filter} 2>/dev/null; "
+                        "[ -s /logs/agent/hermes-session.jsonl ] || "
+                        "hermes sessions export /logs/agent/hermes-session.jsonl "
+                        "--source cli 2>/dev/null) && "
+                        "head -n 1 /logs/agent/hermes-session.jsonl || true"
+                    ),
+                    env={"HERMES_HOME": "/tmp/hermes"},
+                    timeout_sec=30,
+                )
+                native_session_id = self._extract_native_session_id(
+                    export_result.stdout
+                )
+                if native_session_id:
+                    self._native_session_id = native_session_id
+                if self.options.oneshot:
+                    # Usage already populated context, so Trial will not call
+                    # populate_context_post_run. Still produce the native ATIF
+                    # projection, including for non-mounted environments.
+                    for line in (export_result.stdout or "").splitlines():
+                        try:
+                            session = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(session, dict) and isinstance(
+                            session.get("messages"), list
+                        ):
+                            self.logs_dir.mkdir(parents=True, exist_ok=True)
+                            (self.logs_dir / "hermes-session.jsonl").write_text(
+                                line + "\n"
+                            )
+                            self.populate_context_post_run(AgentContext())
+                            break
+            except Exception:
+                pass
+
+    def _runtime_settings(self) -> tuple[dict[str, str], str, str | None]:
         if not self.model_name or "/" not in self.model_name:
             raise ValueError("Model name must be in the format provider/model_name")
 
@@ -465,95 +680,207 @@ class Hermes(BaseInstalledAgent):
         # Native providers with --provider flag use just the model name;
         # everything else (OpenRouter) uses provider/model.
         cli_model = model if hermes_provider_flag else self.model_name
-        config_yaml = self._build_config_yaml(cli_model, self.options.max_turns)
+        return env, cli_model, hermes_provider_flag
 
-        # Pass instruction via env var (safe from shell escaping issues)
-        env["HARBOR_INSTRUCTION"] = instruction
+    def configuration(self, model: str) -> str:
+        """Use the same native configuration for initialization and every CLI turn."""
+        config = yaml.safe_load(self._build_config_yaml(model, self.options.max_turns))
 
-        # Write config.yaml
+        def merge(target: dict[str, Any], source: dict[str, Any]) -> None:
+            for key, value in source.items():
+                if isinstance(value, dict) and isinstance(target.get(key), dict):
+                    merge(target[key], value)
+                else:
+                    target[key] = value
+
+        merge(config, self.options.config_overrides)
+        return yaml.safe_dump(config)
+
+    async def start_interaction(self, environment: BaseEnvironment) -> None:
+        """Open one native connection before the task driver admits any input."""
+        from harbor.utils.private_exec import private_exec
+
+        if not self.options.persistent or getattr(self, "_interaction_dir", None):
+            raise RuntimeError(
+                "Persistent Hermes must be enabled and started exactly once"
+            )
+        env, model, provider = self._runtime_settings()
+        directory = f"/tmp/harbor-hermes-{uuid.uuid4().hex}"
+        self._interaction_dir = directory
+        self._interaction_closed = False
         await self.exec_as_agent(
             environment,
-            command=(
-                "mkdir -p /tmp/hermes && "
-                f"cat > /tmp/hermes/config.yaml << 'EOF'\n{config_yaml}EOF"
-            ),
-            env=env,
+            command=f"mkdir -p {directory} /tmp/hermes /logs/agent && chmod 700 {directory}",
             timeout_sec=10,
         )
-
-        # Append MCP server config
-        mcp_command = self._build_register_mcp_servers_command()
-        if mcp_command:
-            await self.exec_as_agent(
-                environment, command=mcp_command, env=env, timeout_sec=10
-            )
-
-        # Copy skills
-        skills_command = self._build_register_skills_command()
-        if skills_command:
-            await self.exec_as_agent(
-                environment, command=skills_command, env=env, timeout_sec=10
-            )
-
-        # Build hermes CLI command with flags.
-        # hermes uses argparse subcommands; "chat" is the agent loop.
-        # --yolo bypasses interactive tool-approval prompts.
-        cli_parts = [
-            'export PATH="$HOME/.local/bin:$PATH"',
-            "hermes --yolo chat",
-        ]
-        if self._resume:
-            native_session_id = getattr(self, "_native_session_id", None)
-            if native_session_id is None and self._version_was_pinned:
-                raise RuntimeError(
-                    "Cannot resume the pinned Hermes version because the previous "
-                    "run did not export a native session ID."
-                )
-            cli_parts.extend(["--resume", shlex.quote(native_session_id or "latest")])
-        cli_parts.extend(
-            [
-                '-q "$HARBOR_INSTRUCTION"',
-                "-Q",
-                f"--model {shlex.quote(cli_model)}",
-            ]
-        )
-        if hermes_provider_flag:
-            cli_parts.append(f"--provider {shlex.quote(hermes_provider_flag)}")
+        policy: dict[str, Any] = {"model": model, "yolo": True}
+        if provider:
+            policy["provider"] = provider
         if self.options.toolsets:
-            cli_parts.append(f"--toolsets {shlex.quote(str(self.options.toolsets))}")
-
-        run_cmd = (
-            f"{cli_parts[0]} && "
-            f"{' '.join(cli_parts[1:])} "
-            "2>&1 | stdbuf -oL tee /logs/agent/hermes.txt"
+            policy["toolsets"] = [
+                name.strip()
+                for name in self.options.toolsets.split(",")
+                if name.strip()
+            ]
+        if self.options.ignore_rules:
+            policy["ignore_rules"] = True
+        if self.options.max_turns is not None:
+            policy["max_turns"] = self.options.max_turns
+        with tempfile.TemporaryDirectory() as temporary:
+            local = Path(temporary)
+            (local / "config.yaml").write_text(self.configuration(model))
+            (local / "policy.json").write_text(json.dumps(policy))
+            await environment.upload_file(
+                local / "config.yaml", "/tmp/hermes/config.yaml"
+            )
+            await environment.upload_file(
+                local / "policy.json", directory + "/policy.json"
+            )
+        await environment.upload_file(
+            Path(__file__).with_name("hermes_session.py"), directory + "/worker.py"
         )
+        for command in (
+            self._build_register_mcp_servers_command(),
+            self._build_register_skills_command(),
+        ):
+            if command:
+                await self.exec_as_agent(environment, command=command, timeout_sec=10)
+        # Only this one launch receives model credentials. Turn relays use stdlib
+        # Python and a private Unix socket, never a CLI or a second gateway client.
+        command = (
+            f"nohup {shlex.quote(self.options.runtime_python)} {directory}/worker.py serve {directory} "
+            "> /logs/agent/hermes.txt 2>&1 < /dev/null &"
+        )
+        launched = await private_exec(environment, command, env, timeout_sec=15)
+        if launched.return_code:
+            raise RuntimeError("Could not launch persistent Hermes worker")
+        ready = await environment.exec(
+            command=f"python {directory}/worker.py ready {directory}",
+            timeout_sec=READY_TIMEOUT_SEC + 10,
+        )
+        metadata = self._interaction_response(ready)
+        self._native_session_id = metadata["session_id"]
+        self._interaction_metadata = metadata
 
+    @staticmethod
+    def _interaction_response(result) -> dict[str, Any]:
+        if result.return_code:
+            raise RuntimeError(
+                "Hermes interaction failed: "
+                + (result.stderr or result.stdout or "")[-2000:]
+            )
+        for line in reversed((result.stdout or "").splitlines()):
+            if line.startswith("HARBOR_HERMES_RESULT="):
+                return json.loads(line.split("=", 1)[1])
+        raise RuntimeError("Hermes interaction returned no correlated response")
+
+    async def interaction_request(
+        self, environment: BaseEnvironment, action: str, **values
+    ) -> dict[str, Any]:
+        directory = getattr(self, "_interaction_dir", None)
+        if not directory or self._interaction_closed:
+            raise RuntimeError(
+                "Persistent Hermes was not initialized or is already closed"
+            )
+        request_id = uuid.uuid4().hex
+        remote = f"{directory}/{request_id}.json"
+        with tempfile.TemporaryDirectory() as temporary:
+            local = Path(temporary) / "request.json"
+            local.touch(mode=0o600)
+            local.write_text(json.dumps({"id": request_id, "action": action, **values}))
+            await environment.upload_file(local, remote)
+        # The relay unlinks its private request before connecting. A second
+        # Docker exec for cleanup can time out after a committed native result
+        # and incorrectly replace that result with a harness failure. If exec
+        # never starts, the run-scoped private directory dies with the container.
+        response = self._interaction_response(
+            await environment.exec(
+                command=f"python {directory}/worker.py relay {directory} {remote}",
+                timeout_sec=10 if action == "shutdown" else None,
+            )
+        )
+        if response.get("id") != request_id:
+            raise RuntimeError("Hermes returned a result for a different input")
+        return response
+
+    async def _run_persistent(
+        self, instruction: str, environment: BaseEnvironment, context: AgentContext
+    ) -> None:
+        response = await self.interaction_request(
+            environment, "prompt", text=instruction
+        )
+        usage = response.get("usage") or {}
+        native_id = usage.get("session_id") or getattr(self, "_native_session_id", None)
+        previous = getattr(self, "_native_usage_totals", {})
+        for field, key in (
+            ("n_input_tokens", "input_tokens"),
+            ("n_output_tokens", "output_tokens"),
+            ("n_cache_tokens", "cache_read_tokens"),
+            ("cost_usd", "estimated_cost_usd"),
+        ):
+            value = usage.get(key)
+            prior = (
+                previous.get(key) if previous.get("session_id") == native_id else None
+            )
+            if value is not None:
+                setattr(
+                    context,
+                    field,
+                    value - prior if prior is not None and value >= prior else value,
+                )
+        self._native_usage_totals = {**usage, "session_id": native_id}
+        if native_id:
+            self._native_session_id = native_id
+        context.metadata = {
+            **(context.metadata or {}),
+            "hermes_interaction": {
+                **self._interaction_metadata,
+                "request_id": response["id"],
+                "admission_id": response.get("admission_id"),
+                "native_session_id": native_id,
+            },
+        }
+        if not response.get("ok"):
+            raise NativeTurnError(
+                "Hermes turn did not complete: "
+                + str(
+                    response.get("error")
+                    or usage.get("turn_exit_reason")
+                    or response.get("outcome")
+                ),
+                native_settled=bool(response.get("outcome"))
+                and not response.get("error"),
+            )
+
+    async def close_interaction(
+        self, environment: BaseEnvironment, *, aborted: bool = False
+    ) -> None:
+        """Close transport and export once. On abort, the driver must first fence execution."""
+        if not getattr(self, "_interaction_dir", None) or self._interaction_closed:
+            return
         try:
-            await self.exec_as_agent(environment, command=run_cmd, env=env)
+            if not aborted:
+                response = await self.interaction_request(environment, "shutdown")
+                if not response.get("ok"):
+                    raise RuntimeError(str(response.get("error")))
         finally:
-            try:
-                export_result = await self.exec_as_agent(
+            self._interaction_closed = True
+            native_id = getattr(self, "_native_session_id", None)
+            if native_id:
+                exported = await self.exec_as_agent(
                     environment,
                     command=(
                         'export PATH="$HOME/.local/bin:$PATH" && '
-                        # hermes stores `chat -q` runs under source "oneshot" since
-                        # 2026-09 (older releases: "cli"); the wrong filter writes an
-                        # empty file and drops the ATIF trajectory and token counts.
-                        # Either filter keeps subagent sessions (source "tool") out.
-                        "(hermes sessions export /logs/agent/hermes-session.jsonl "
-                        "--source oneshot 2>/dev/null; "
-                        "[ -s /logs/agent/hermes-session.jsonl ] || "
                         "hermes sessions export /logs/agent/hermes-session.jsonl "
-                        "--source cli 2>/dev/null) && "
-                        "head -n 1 /logs/agent/hermes-session.jsonl || true"
+                        f"--session-id {shlex.quote(native_id)}"
                     ),
                     env={"HERMES_HOME": "/tmp/hermes"},
                     timeout_sec=30,
                 )
-                native_session_id = self._extract_native_session_id(
-                    export_result.stdout
-                )
-                if native_session_id:
-                    self._native_session_id = native_session_id
-            except Exception:
-                pass
+                if exported.return_code == 0:
+                    self.logs_dir.mkdir(parents=True, exist_ok=True)
+                    await environment.download_file(
+                        "/logs/agent/hermes-session.jsonl",
+                        self.logs_dir / "hermes-session.jsonl",
+                    )
+                    self.populate_context_post_run(AgentContext())
