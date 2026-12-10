@@ -395,7 +395,15 @@ class Trial(ABC):
                 _source_trial_dir=source_trial_dir,
             )
 
-        if task.has_steps:
+        if task.config.interaction is not None:
+            from harbor.trial.scenario import ScenarioTrial
+
+            trial = ScenarioTrial(
+                config,
+                _task=task,
+                _task_download_result=task_download_result,
+            )
+        elif task.has_steps:
             from harbor.trial.multi_step import MultiStepTrial
 
             trial = MultiStepTrial(

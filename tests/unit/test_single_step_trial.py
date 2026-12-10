@@ -297,7 +297,7 @@ async def test_verifier_errors_propagate_unchanged(
 
     with (
         patch(
-            "harbor.trial.single_step.resolve_task_verifier_mode",
+            "harbor.trial.single_environment.resolve_task_verifier_mode",
             return_value=mode,
         ),
         pytest.raises(type(error)) as exc_info,

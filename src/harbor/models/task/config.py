@@ -798,6 +798,13 @@ class MultiStepRewardStrategy(str, Enum):
     FINAL = "final"
 
 
+class InteractionConfig(BaseModel):
+    """Trusted, host-installed task driver for dynamically arriving inputs."""
+
+    driver: str = Field(pattern=r"^[A-Za-z_][\w.]*:[A-Za-z_]\w*$")
+    options: dict[str, Any] = Field(default_factory=dict)
+
+
 class TaskConfig(BaseModel):
     schema_version: str = "1.4"
     task: PackageInfo | None = Field(
@@ -823,7 +830,14 @@ class TaskConfig(BaseModel):
         ),
     )
     steps: list[StepConfig] | None = None
+    interaction: InteractionConfig | None = None
     artifacts: list[str | ArtifactConfig] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_interaction(self) -> "TaskConfig":
+        if self.interaction is not None and self.steps:
+            raise ValueError("interaction and static steps cannot be combined")
+        return self
 
     @field_validator("steps")
     @classmethod
