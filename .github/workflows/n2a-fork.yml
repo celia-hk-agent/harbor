@@ -1,0 +1,81 @@
+name: N2A Harbor Fork
+
+on:
+  push:
+    branches: ["codex/official-history", "codex/official-history-pr"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_PYTHON: "3.12"
+  HARBOR_TEST_HERMES_SOURCE: ${{ github.workspace }}/.audit/hermes-agent
+
+jobs:
+  fork-acceptance:
+    name: Fork acceptance (Python 3.12)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Fetch pinned public Hermes helper
+        uses: actions/checkout@v6
+        with:
+          repository: NousResearch/hermes-agent
+          ref: ca069e12239a2c8d13887ac9f983557d00bdcfd2
+          path: .audit/hermes-agent
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v8.1.0
+        with:
+          version: "0.11.8"
+          enable-cache: true
+          cache-suffix: n2a-fork-py312
+      - name: Install frozen development dependencies
+        run: uv sync --frozen --dev
+      - name: Check pinned helper source
+        run: |
+          test "$(git -C "$HARBOR_TEST_HERMES_SOURCE" rev-parse HEAD)" = ca069e12239a2c8d13887ac9f983557d00bdcfd2
+          test -f "$HARBOR_TEST_HERMES_SOURCE/hermes_cli/gateway_mutations.py"
+      - name: Check ordinary imports without N2A packages
+        run: |
+          uv run --frozen python - <<'PY'
+          import importlib.util
+          import sys
+
+          from harbor.trial.multi_step import MultiStepTrial
+          from harbor.trial.scenario import ScenarioTrial
+          from harbor.trial.single_step import SingleStepTrial
+
+          packages = (
+              "n2a", "n2a_orchestrator", "n2a_service", "n2a_protocol",
+              "n2a_harbor_adapter", "integrations",
+          )
+          for package in packages:
+              if importlib.util.find_spec(package) is not None:
+                  raise RuntimeError(f"Unexpected N2A dependency: {package}")
+              if any(name == package or name.startswith(package + ".") for name in sys.modules):
+                  raise RuntimeError(f"Unexpected N2A import: {package}")
+          print("Imported", SingleStepTrial.__name__, MultiStepTrial.__name__, ScenarioTrial.__name__)
+          PY
+      - name: Run the verified 226-test fork acceptance suite
+        run: >-
+          uv run --frozen pytest
+          tests/unit/trial/
+          tests/unit/test_single_step_trial.py
+          tests/unit/test_interaction.py
+          tests/unit/agents/installed/test_hermes_cli.py
+          tests/unit/agents/installed/test_hermes_mcp.py
+          tests/unit/agents/installed/test_hermes_checkpoint.py
+          tests/unit/agents/installed/test_hermes_session.py
+          tests/unit/agents/installed/test_openclaw.py
+          tests/unit/agents/installed/test_openclaw_interaction.py
+          tests/unit/agents/installed/test_persistent_acp.py
+          tests/unit/utils/test_private_exec.py
