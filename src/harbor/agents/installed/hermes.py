@@ -743,10 +743,7 @@ class Hermes(BaseInstalledAgent):
         if hermes_provider_flag:
             cli_parts.append(f"--provider {shlex.quote(hermes_provider_flag)}")
         if (
-            _hermes_provider(
-                self._parse_model_name(self.model_name)[0], self._model_api_format
-            )
-            == "anthropic"
+            hermes_provider_flag == "anthropic"
             and self.model_connection.execution_base_url
             and not self._model_api_format
         ):

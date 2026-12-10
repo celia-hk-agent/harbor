@@ -127,14 +127,20 @@ class ScenarioTrial(SingleEnvironmentTrial):
                     if t.agent_result is not None
                     and getattr(t.agent_result, field) is not None
                 ]
-                if values:
+                unpriced = field == "cost_usd" and any(
+                    turn.agent_result is not None and turn.agent_result.cost_usd is None
+                    for turn in turns
+                )
+                if values and not unpriced:
                     setattr(total, field, sum(values))
+            model_usage: dict[str, ModelUsage] = {}
             for turn in turns:
                 if turn.agent_result is None:
                     continue
                 for model, usage in (turn.agent_result.model_usage or {}).items():
-                    previous = total.model_usage.get(model)
-                    total.model_usage[model] = ModelUsage(
+                    previous = model_usage.get(model)
+                    costs = [usage.cost_usd] + ([previous.cost_usd] if previous else [])
+                    model_usage[model] = ModelUsage(
                         n_input_tokens=(previous.n_input_tokens if previous else 0)
                         + usage.n_input_tokens,
                         n_cache_tokens=(previous.n_cache_tokens if previous else 0)
@@ -142,10 +148,10 @@ class ScenarioTrial(SingleEnvironmentTrial):
                         n_output_tokens=(previous.n_output_tokens if previous else 0)
                         + usage.n_output_tokens,
                         cost_usd=(
-                            (previous.cost_usd if previous else 0) + usage.cost_usd
-                            if usage.cost_usd is not None
-                            and (previous is None or previous.cost_usd is not None)
+                            sum(cost for cost in costs if cost is not None)
+                            if all(cost is not None for cost in costs)
                             else None
                         ),
                     )
+            total.model_usage = model_usage
             self.result.agent_result = total
