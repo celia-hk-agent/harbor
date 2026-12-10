@@ -10,7 +10,6 @@ from pathlib import Path
 
 from harbor.models.agent.context import AgentContext, ModelUsage
 from harbor.utils.private_exec import private_exec
-from harbor.utils.trajectory_utils import load_model_usage_from_trajectory
 
 DIRECTORY = "/tmp/harbor-acp"
 
@@ -141,11 +140,7 @@ class PersistentACP:
         await self.environment.download_dir(
             "/logs/agent/sessions", self.agent.logs_dir / "sessions"
         )
-        cumulative = AgentContext()
-        self.agent.populate_context_post_run(cumulative)
-        cumulative.model_usage = load_model_usage_from_trajectory(
-            self.agent.logs_dir / "trajectory.json"
-        )
+        cumulative = self.agent.collect_interaction_usage()
 
         def delta(value, previous):
             if value is None:
@@ -162,23 +157,47 @@ class PersistentACP:
             "n_output_tokens",
             "cost_usd",
         ):
+            previous = getattr(self._usage_totals, field)
+            value = getattr(cumulative, field)
+            if (
+                field == "cost_usd"
+                and not self._usage_totals.is_empty()
+                and (
+                    previous is None
+                    or (cumulative.metadata or {}).get("cost_source")
+                    != (self._usage_totals.metadata or {}).get("cost_source")
+                )
+            ):
+                value = None
             setattr(
                 context,
                 field,
-                delta(getattr(cumulative, field), getattr(self._usage_totals, field)),
+                delta(value, previous),
             )
         if cumulative.model_usage is not None:
             context.model_usage = {}
             for name, usage in cumulative.model_usage.items():
                 previous = (self._usage_totals.model_usage or {}).get(
-                    name, ModelUsage()
+                    name, ModelUsage(cost_usd=0.0)
                 )
                 context.model_usage[name] = ModelUsage.model_validate(
                     {
-                        key: delta(value, getattr(previous, key))
+                        key: (
+                            None
+                            if key == "cost_usd" and previous.cost_usd is None
+                            else delta(value, getattr(previous, key))
+                        )
                         for key, value in usage.model_dump().items()
                     }
                 )
+        if context.cost_usd is None:
+            costs = [usage.cost_usd for usage in (context.model_usage or {}).values()]
+            context.cost_usd = (
+                sum(costs)
+                if costs and all(value is not None for value in costs)
+                else None
+            )
+        context.metadata = {**(context.metadata or {}), **(cumulative.metadata or {})}
         self._usage_totals = cumulative
 
     async def close(self, aborted=False):

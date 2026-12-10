@@ -40,19 +40,23 @@ class Gateway:
         return {"status": "applied"}
 
 
-@pytest.fixture
-def native_helper(monkeypatch):
+@pytest.fixture(scope="session")
+def native_helper_source():
     # Exercise the pinned SDK's actual CAS/idempotency helper, not a replacement
     # implementation. The SDK is a separately fetched source in this repository.
-    source = Path(
+    return Path(
         os.environ.get(
             "HARBOR_TEST_HERMES_SOURCE",
             Path(__file__).resolve().parents[5] / "hermes-agent",
         )
     )
-    if not source.is_dir():
+
+
+@pytest.fixture
+def native_helper(monkeypatch, native_helper_source):
+    if not native_helper_source.is_dir():
         pytest.skip("Pinned Hermes source not present")
-    monkeypatch.syspath_prepend(str(source))
+    monkeypatch.syspath_prepend(str(native_helper_source))
 
 
 @pytest.mark.asyncio

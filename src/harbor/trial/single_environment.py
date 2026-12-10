@@ -1,5 +1,6 @@
 from abc import abstractmethod
 from typing import override
+from uuid import UUID
 
 from harbor.models.task.task import Task
 from harbor.models.task.verifier_mode import (
@@ -22,9 +23,13 @@ class SingleEnvironmentTrial(Trial):
         *,
         _task: Task | None = None,
         _task_download_result: TaskDownloadResult,
+        _trial_id: UUID | None = None,
     ):
         super().__init__(
-            config, _task=_task, _task_download_result=_task_download_result
+            config,
+            _task=_task,
+            _task_download_result=_task_download_result,
+            _trial_id=_trial_id,
         )
         self._are_artifacts_collected = False
 
@@ -71,7 +76,10 @@ class SingleEnvironmentTrial(Trial):
         self._are_artifacts_collected = True
 
     async def _run_verifier(self) -> None:
-        if self.config.verifier.disable:
+        if self.config.verifier.disable or (
+            self.result.exception_info is not None
+            and not self.result.exception_info.policy.should_grade
+        ):
             return
 
         await self._emit(TrialEvent.VERIFICATION_START)

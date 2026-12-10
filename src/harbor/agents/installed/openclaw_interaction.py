@@ -18,8 +18,8 @@ def configuration(agent):
         model={"primary": agent.model_name, "fallbacks": []},
         skipBootstrap=True,
     )
-    if agent.options.thinking:
-        defaults["thinkingDefault"] = agent.options.thinking
+    if agent.options.reasoning_effort:
+        defaults["thinkingDefault"] = agent.options.reasoning_effort
     config["gateway"] = {
         "mode": "local",
         "port": 18789,
@@ -43,9 +43,11 @@ def configuration(agent):
 
 
 async def install(agent, environment):
-    if not agent.model_name or "/" not in agent.model_name:
-        raise ValueError("OpenClaw requires provider/model")
-    agent._validate_provider(agent.model_name.split("/", 1)[0])
+    if not agent.model_name:
+        raise ValueError("OpenClaw requires a model")
+    provider, _ = agent._parse_model_name(agent.model_name)
+    if not agent.skip_model_parsing and provider is not None:
+        agent._validate_provider(provider)
     agent._openclaw_gateway_token = secrets.token_urlsafe(32)
     result = await environment.exec(
         command=f"mkdir -p {PLUGIN} {STATE} /logs/agent/sessions && chmod 700 {DIRECTORY} {STATE}"
@@ -97,12 +99,7 @@ async def install(agent, environment):
 
 
 def runtime_env(agent):
-    provider = agent.model_name.split("/", 1)[0]
-    values = {
-        key: agent._get_env(key)
-        for key in agent._provider_env_keys(provider)
-        if agent._get_env(key)
-    }
+    values = dict(agent.model_connection.env)
     return {
         **values,
         "OPENCLAW_STATE_DIR": STATE,

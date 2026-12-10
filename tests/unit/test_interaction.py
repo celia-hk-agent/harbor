@@ -40,6 +40,9 @@ def trial_for(driver):
         config=SimpleNamespace(agent=SimpleNamespace(user=None))
     )
     trial._sync_agent_output = AsyncMock()
+    trial.config = SimpleNamespace(environment=SimpleNamespace(record=False))
+    trial.agent_environment = SimpleNamespace()
+    trial.paths = SimpleNamespace()
     return trial
 
 

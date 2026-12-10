@@ -12,6 +12,12 @@ from harbor.models.agent.context import AgentContext
 from harbor.agents.installed.openclaw import OpenClaw
 
 
+def collected(populate):
+    context = AgentContext(model_usage={})
+    populate(context)
+    return context
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "agent_type,model",
@@ -84,7 +90,9 @@ async def test_session_reports_current_turn_usage_from_native_cumulative_totals(
             snapshots
         )
 
-    agent = SimpleNamespace(logs_dir=tmp_path, populate_context_post_run=populate)
+    agent = SimpleNamespace(
+        logs_dir=tmp_path, collect_interaction_usage=lambda: collected(populate)
+    )
     environment = AsyncMock()
     session = PersistentACP(agent, environment)
     session.session_id = "one-session"
@@ -132,7 +140,8 @@ async def test_rejects_unrelated_or_incomplete_receipt(change, tmp_path):
     environment = AsyncMock()
     session = PersistentACP(
         SimpleNamespace(
-            logs_dir=tmp_path, populate_context_post_run=lambda context: None
+            logs_dir=tmp_path,
+            collect_interaction_usage=lambda: AgentContext(model_usage={}),
         ),
         environment,
     )
@@ -329,7 +338,9 @@ async def test_failed_correlated_receipt_keeps_usage_without_double_counting(tmp
         context.n_input_tokens = next(snapshots)
 
     session = PersistentACP(
-        SimpleNamespace(logs_dir=tmp_path, populate_context_post_run=populate),
+        SimpleNamespace(
+            logs_dir=tmp_path, collect_interaction_usage=lambda: collected(populate)
+        ),
         AsyncMock(),
     )
     session.request = AsyncMock(
