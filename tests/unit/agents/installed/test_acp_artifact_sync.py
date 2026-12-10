@@ -3,7 +3,7 @@
 import json
 import shlex
 import shutil
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -67,7 +67,12 @@ class ArtifactEnvironment:
     async def download_dir(self, source, target):
         self.downloads.append(source)
         # A wrong source raises just as Docker engine cp does; never invent a dir.
-        shutil.copytree(self.remote(source), target, dirs_exist_ok=True)
+        original = self.remote(source)
+        for path in original.rglob("*"):
+            destination = Path(target) / path.relative_to(original)
+            if path.is_symlink() and destination.is_symlink():
+                destination.unlink()
+        shutil.copytree(original, target, symlinks=True, dirs_exist_ok=True)
 
 
 def native_transcript(agent_type, root):

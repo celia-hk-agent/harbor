@@ -119,9 +119,13 @@ class PersistentACP:
         source = source or self.agent.interaction_session_logs_dir
         target = self.agent.logs_dir / "sessions"
         self._write_session_metadata()
+        validate_output_path(target, self.agent.logs_dir)
         if self.environment.is_path_mounted(source, target):
             await self.environment.prepare_logs_for_host()
-            return any(path.is_file() for path in target.rglob("*.jsonl"))
+            transcripts = list(target.rglob("*.jsonl"))
+            if any(path.is_symlink() for path in transcripts):
+                return False
+            return any(path.is_file() for path in transcripts)
         available = await self.environment.exec(
             command=f"test -d {shlex.quote(source.as_posix())}", timeout_sec=10
         )
@@ -130,15 +134,25 @@ class PersistentACP:
         if available.return_code != 0:
             raise RuntimeError("Could not inspect native ACP transcript directory")
         with tempfile.TemporaryDirectory(prefix="harbor-acp-transcripts-") as directory:
+            downloaded = Path(directory) / "download"
+            downloaded.mkdir()
+            await self.environment.download_dir(source.as_posix(), downloaded)
             snapshot = Path(directory) / "sessions"
             snapshot.mkdir()
-            await self.environment.download_dir(source.as_posix(), snapshot)
+            # SDK state/debug links are not owned by the transcript cache.
+            # Keep the same regular-JSONL input contract as live SSH streaming.
+            for path in downloaded.rglob("*.jsonl"):
+                if path.is_symlink() or not path.is_file():
+                    continue
+                validate_output_path(path, downloaded)
+                destination = snapshot / path.relative_to(downloaded)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, destination)
             transcripts = {
                 path.relative_to(snapshot)
                 for path in snapshot.rglob("*.jsonl")
                 if path.is_file()
             }
-            validate_output_path(target, self.agent.logs_dir)
             validate_directory_copy(snapshot, target)
             for path in target.rglob("*.jsonl"):
                 if not path.is_dir() and path.relative_to(target) not in transcripts:
