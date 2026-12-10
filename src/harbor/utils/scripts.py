@@ -232,3 +232,21 @@ def safe_bin_symlink_command(source: str, dest: str) -> str:
         f'_hb_real="$(readlink -f {src} 2>/dev/null || echo {src})" && '
         f'if [ "$_hb_real" != {dst} ]; then ln -sf "$_hb_real" {dst}; fi'
     )
+
+
+def ensure_npm_package_command(package: str, version: str, binary: str) -> str:
+    """Reuse an exact global package only when PATH resolves to its own entrypoint."""
+    verify = (
+        "const fs=require('fs'),path=require('path'),p=require(process.argv[1]);"
+        "const bin=typeof p.bin==='string'?p.bin:p.bin[process.argv[3]];"
+        "process.exit(p.version===process.argv[2]&&"
+        "fs.realpathSync(process.argv[4])==="
+        "fs.realpathSync(path.resolve(path.dirname(process.argv[1]),bin))?0:1)"
+    )
+    return (
+        f"if ! node -e {shlex.quote(verify)} "
+        f'"$(npm root -g)/"{shlex.quote(package + "/package.json")} '
+        f"{shlex.quote(version)} {shlex.quote(binary)} "
+        f'"$(command -v {shlex.quote(binary)} || true)" 2>/dev/null; then '
+        f"npm install -g {shlex.quote(package + '@' + version)}; fi"
+    )
