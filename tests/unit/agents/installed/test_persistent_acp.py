@@ -61,6 +61,35 @@ def test_public_driver_environment_uses_agent_precedence(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_close_attempts_agent_teardown_when_worker_stop_fails():
+    agent = SimpleNamespace(acp_teardown=AsyncMock())
+    environment = SimpleNamespace(
+        exec=AsyncMock(side_effect=RuntimeError("stop failed"))
+    )
+    session = PersistentACP(agent, environment)
+    with pytest.raises(RuntimeError, match="stop failed"):
+        await session.close(aborted=True)
+    agent.acp_teardown.assert_awaited_once_with(environment)
+    assert session.closed
+
+
+@pytest.mark.asyncio
+async def test_failed_startup_keeps_original_error_if_cleanup_also_fails(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        PersistentACP, "start", AsyncMock(side_effect=RuntimeError("launch failed"))
+    )
+    monkeypatch.setattr(
+        PersistentACP, "close", AsyncMock(side_effect=RuntimeError("stop failed"))
+    )
+    agent = Codex(logs_dir=tmp_path, model_name="openai/model")
+    with pytest.raises(RuntimeError, match="launch failed") as caught:
+        await agent.start_interaction(AsyncMock(), mcp_servers=[])
+    assert "stop failed" in caught.value.__notes__[0]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "change",
     [

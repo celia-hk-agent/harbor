@@ -32,8 +32,11 @@ class ACPAgentMixin(ABC):
         self._persistent_acp = session
         try:
             await session.start(mcp_servers=mcp_servers, env=env)
-        except BaseException:
-            await session.close(aborted=True)
+        except BaseException as exc:
+            try:
+                await session.close(aborted=True)
+            except Exception as cleanup_error:
+                exc.add_note(f"ACP startup cleanup also failed: {cleanup_error}")
             raise
         return session
 

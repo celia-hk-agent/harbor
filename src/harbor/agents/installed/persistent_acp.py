@@ -124,10 +124,13 @@ class PersistentACP:
                 await self.request("shutdown")
         finally:
             self.closed = True
-            await self.environment.exec(
-                command=f"python {DIRECTORY}/worker.py stop {DIRECTORY}", timeout_sec=15
-            )
-            await self.agent.acp_teardown(self.environment)
+            try:
+                await self.environment.exec(
+                    command=f"python {DIRECTORY}/worker.py stop {DIRECTORY}",
+                    timeout_sec=15,
+                )
+            finally:
+                await self.agent.acp_teardown(self.environment)
             if self.session_id:
                 await self.environment.download_dir(
                     "/logs/agent/sessions", self.agent.logs_dir / "sessions"
