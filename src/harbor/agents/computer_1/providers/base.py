@@ -15,6 +15,8 @@ so a default install (without the vendor SDKs) still runs the generic harness.
 
 from __future__ import annotations
 
+from harbor.agents.agent_auth_resolution import parse_model_name
+
 import base64
 import importlib
 import logging
@@ -85,20 +87,35 @@ def prompt_cache_key(session_id: str) -> str:
     return f"computer-1-{session_id}"
 
 
+# Gemini models documented as supporting the Computer Use tool:
+# https://ai.google.dev/gemini-api/docs/computer-use#model-versions
+_GEMINI_COMPUTER_USE_MODELS = frozenset(
+    {
+        "gemini-4-carbon",
+        "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.7-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3-flash-preview",
+    }
+)
+
+
 def is_computer_use_model(model_name: str) -> bool:
     """Whether *model_name* supports a native computer-use tool.
 
     Primary signal: litellm's model-metadata flag ``supports_computer_use``.
     Fallback (when litellm hasn't mapped the model yet): a small pattern --
     models containing ``computer-use``/``computer_use`` (e.g. Gemini); Claude
-    ``sonnet``/``opus``/``fable``/``mythos`` families and ``haiku-4-5``
+    ``sonnet``/``opus``/``fable``/``mythos`` families and haiku 4.5+
     (Claude 3-era haiku stays excluded); OpenAI gpt-5.4+.
     """
     lowered = model_name.lower()
     # LiteLLM may lag newly released Gemini Computer Use models and report an
     # explicit false capability flag. Keep the vendor-documented model here so
     # stale third-party metadata cannot block the native integration.
-    if lowered.rsplit("/", 1)[-1] in {"gemini-3.7-flash", "gemini-3.8-flash"}:
+    if lowered.rsplit("/", 1)[-1] in _GEMINI_COMPUTER_USE_MODELS:
         return True
 
     try:
@@ -119,12 +136,33 @@ def is_computer_use_model(model_name: str) -> bool:
         or "mythos" in lowered
     ):
         return True
-    # Haiku 4.5 is the first computer-use-capable haiku (legacy tool).
-    if "claude" in lowered and "haiku-4-5" in lowered:
+    # Haiku 4.5 is the first computer-use-capable haiku (Claude 3-era haiku
+    # stays excluded). Version-aware so dated, Bedrock, and newer IDs such as
+    # ``claude-haiku-5-5`` do not need to be listed here.
+    claude = claude_model_version(lowered)
+    if claude is not None and claude[0] == "haiku" and claude[1] >= (4, 5):
         return True
     if _is_computer_use_gpt(lowered):
         return True
     return False
+
+
+# ``claude-opus-5-5``, ``claude-sonnet-5``, ``claude-haiku-4-5-20251001``,
+# ``us.anthropic.claude-fable-5-2-v1:0``: the family name followed by the
+# version. ``(?!\d)`` keeps a date suffix (``claude-sonnet-4-20250514``) from
+# being read as a minor version. Claude 3-era names put the version first
+# (``claude-3-5-haiku``) and deliberately do not match.
+_CLAUDE_VERSION_RE = re.compile(
+    r"claude-(opus|sonnet|haiku|fable|mythos)-(\d{1,2})(?:-(\d{1,2}))?(?!\d)"
+)
+
+
+def claude_model_version(model_name: str) -> tuple[str, tuple[int, int]] | None:
+    """Parse ``(family, (major, minor))`` from a Claude 4+ model string."""
+    match = _CLAUDE_VERSION_RE.search(model_name.lower())
+    if match is None:
+        return None
+    return match.group(1), (int(match.group(2)), int(match.group(3) or 0))
 
 
 # First GPT release with the GA ``computer`` tool. Compared as a tuple so a
@@ -188,7 +226,12 @@ def canonical_inkling_model(model_name: str) -> str | None:
     return canonical + (match.group(2) or "")
 
 
-def resolve_provider_name(model_name: str, provider_override: str | None = None) -> str:
+def resolve_provider_name(
+    model_name: str,
+    provider_override: str | None = None,
+    *,
+    skip_model_parsing: bool = False,
+) -> str:
     """Resolve the provider name for *model_name*.
 
     Default: route Inkling directly to Tinker, otherwise infer from the
@@ -205,6 +248,8 @@ def resolve_provider_name(model_name: str, provider_override: str | None = None)
                 f"Unknown computer-1 provider {name!r}. "
                 f"Available providers: {sorted(_PROVIDER_REGISTRY)}"
             )
+    elif skip_model_parsing:
+        name = "litellm"
     elif canonical_inkling_model(
         model_name
     ) is not None or model_name.lower().startswith("tinker/"):
@@ -217,7 +262,11 @@ def resolve_provider_name(model_name: str, provider_override: str | None = None)
             raise ValueError("Tinker computer adapter requires an Inkling model")
         return name
 
-    if name != "litellm" and not is_computer_use_model(model_name):
+    if (
+        name != "litellm"
+        and not skip_model_parsing
+        and not is_computer_use_model(model_name)
+    ):
         raise ValueError(
             f"Model {model_name!r} is not a computer-use model for the "
             f"{name!r} harness. Use a computer-use-capable model, or pass "
@@ -352,9 +401,16 @@ class ComputerProvider(ABC):
         model_name: str,
         desktop_width: int,
         desktop_height: int,
+        skip_model_parsing: bool = False,
     ) -> None:
-        for prefix in self.model_prefixes:
-            model_name = model_name.removeprefix(prefix)
+        if self.model_prefixes and not skip_model_parsing:
+            provider, model_id = parse_model_name(model_name)
+            if provider is not None and f"{provider}/" not in self.model_prefixes:
+                raise ValueError(
+                    f"{type(self).__name__} cannot route backend {provider!r}; "
+                    "use the generic LiteLLM provider for this backend."
+                )
+            model_name = model_id
         self.model_name = model_name
         self.desktop_width = desktop_width
         self.desktop_height = desktop_height
@@ -363,6 +419,7 @@ class ComputerProvider(ABC):
     def from_agent(cls, agent: "Computer1") -> "ComputerProvider":
         return cls(
             model_name=agent._model_name,
+            skip_model_parsing=agent.skip_model_parsing,
             desktop_width=agent._desktop_geometry.desktop_width,
             desktop_height=agent._desktop_geometry.desktop_height,
         )
@@ -400,6 +457,12 @@ class StepProvider(ComputerProvider):
     # Image format the provider's API payload requires ("png" providers read
     # the env-side latest.png via Computer1Session.latest_png_data_url()).
     payload_format: str = "webp"
+
+    # Screenshot sizing the session applies before the provider sees an image
+    # (see Computer1Session.configure_screenshots). ``None`` leaves captures
+    # at desktop size and zoom crops at their native size.
+    screenshot_frame_size: tuple[int, int] | None = None
+    zoom_fit_size: tuple[int, int] | None = None
 
     @abstractmethod
     async def create_initial_step(

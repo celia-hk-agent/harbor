@@ -1,7 +1,10 @@
 """Resident interaction delegation and response correlation."""
 
+import os
+import shutil
+from pathlib import PurePosixPath
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -9,7 +12,42 @@ from harbor.agents.installed.persistent_acp import PersistentACP
 from harbor.agents.installed.codex import Codex
 from harbor.agents.installed.claude_code import ClaudeCode
 from harbor.models.agent.context import AgentContext
+from harbor.environments.base import ExecResult
 from harbor.agents.installed.openclaw import OpenClaw
+
+
+def artifact_environment(logs_dir):
+    environment = AsyncMock()
+    environment.is_path_mounted = Mock(return_value=False)
+    environment.exec.return_value = ExecResult(return_code=0)
+
+    async def download(source, target):
+        original = logs_dir / "sessions"
+        if original.is_dir():
+            shutil.copytree(original, target, dirs_exist_ok=True)
+        else:
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "counter-fixture.jsonl").write_text("{}\n")
+
+    environment.download_dir.side_effect = download
+    return environment
+
+
+def collected(populate):
+    context = AgentContext(model_usage={})
+    populate(context)
+    return context
+
+
+@pytest.fixture(autouse=True)
+def preserve_worker_process_umask():
+    # serve() normally runs in its own process; these unit tests run it inline.
+    original = os.umask(0)
+    os.umask(original)
+    try:
+        yield
+    finally:
+        os.umask(original)
 
 
 @pytest.mark.asyncio
@@ -84,8 +122,12 @@ async def test_session_reports_current_turn_usage_from_native_cumulative_totals(
             snapshots
         )
 
-    agent = SimpleNamespace(logs_dir=tmp_path, populate_context_post_run=populate)
-    environment = AsyncMock()
+    agent = SimpleNamespace(
+        logs_dir=tmp_path,
+        interaction_session_logs_dir=PurePosixPath("/logs/agent/sessions"),
+        collect_interaction_usage=lambda: collected(populate),
+    )
+    environment = artifact_environment(tmp_path)
     session = PersistentACP(agent, environment)
     session.session_id = "one-session"
     session.request = AsyncMock(
@@ -129,10 +171,12 @@ async def test_failed_startup_keeps_original_error_if_cleanup_also_fails(
     ],
 )
 async def test_rejects_unrelated_or_incomplete_receipt(change, tmp_path):
-    environment = AsyncMock()
+    environment = artifact_environment(tmp_path)
     session = PersistentACP(
         SimpleNamespace(
-            logs_dir=tmp_path, populate_context_post_run=lambda context: None
+            logs_dir=tmp_path,
+            interaction_session_logs_dir=PurePosixPath("/logs/agent/sessions"),
+            collect_interaction_usage=lambda: AgentContext(model_usage={}),
         ),
         environment,
     )
@@ -148,7 +192,13 @@ async def test_rejects_unrelated_or_incomplete_receipt(change, tmp_path):
     session.upload = upload
     with pytest.raises(RuntimeError):
         await session.run("input", AgentContext())
-    assert environment.exec.await_count == 1
+    assert (
+        sum(
+            "/worker.py relay " in call.kwargs["command"]
+            for call in environment.exec.await_args_list
+        )
+        == 1
+    )
 
 
 @pytest.mark.asyncio
@@ -329,8 +379,12 @@ async def test_failed_correlated_receipt_keeps_usage_without_double_counting(tmp
         context.n_input_tokens = next(snapshots)
 
     session = PersistentACP(
-        SimpleNamespace(logs_dir=tmp_path, populate_context_post_run=populate),
-        AsyncMock(),
+        SimpleNamespace(
+            logs_dir=tmp_path,
+            interaction_session_logs_dir=PurePosixPath("/logs/agent/sessions"),
+            collect_interaction_usage=lambda: collected(populate),
+        ),
+        artifact_environment(tmp_path),
     )
     session.request = AsyncMock(
         side_effect=[

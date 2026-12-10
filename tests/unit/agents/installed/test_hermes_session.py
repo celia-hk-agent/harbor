@@ -1,6 +1,7 @@
 import asyncio
 import json
 from contextlib import AsyncExitStack, asynccontextmanager
+import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -10,6 +11,17 @@ from harbor.agents.installed import hermes_session
 from harbor.agents.installed.hermes import Hermes
 from harbor.agents.installed.hermes_session import NativeSession
 from harbor.models.agent.context import AgentContext
+
+
+@pytest.fixture(autouse=True)
+def preserve_worker_process_umask():
+    # serve() normally runs in its own process; these unit tests run it inline.
+    original = os.umask(0)
+    os.umask(original)
+    try:
+        yield
+    finally:
+        os.umask(original)
 
 
 @pytest.mark.parametrize(

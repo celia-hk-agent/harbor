@@ -4,13 +4,16 @@ The interaction driver owns admission; this helper only owns transport/lifecycle
 """
 
 import json
+import shlex
+import shutil
 import tempfile
 import uuid
 from pathlib import Path
 
-from harbor.models.agent.context import AgentContext, ModelUsage
+from harbor.models.agent.context import AgentContext
+from harbor.utils.cumulative_usage import CumulativeUsageTracker
 from harbor.utils.private_exec import private_exec
-from harbor.utils.trajectory_utils import load_model_usage_from_trajectory
+from harbor.utils.path_safety import validate_directory_copy, validate_output_path
 
 DIRECTORY = "/tmp/harbor-acp"
 
@@ -28,7 +31,8 @@ class PersistentACP:
         self.agent, self.environment = agent, environment
         self.session_id = None
         self.closed = False
-        self._usage_totals = AgentContext()
+        self._usage = CumulativeUsageTracker()
+        self._session_metadata = {}
 
     async def upload(self, name, value):
         with tempfile.TemporaryDirectory() as temporary:
@@ -94,7 +98,69 @@ class PersistentACP:
             )
         )
         self.session_id = ready["sessionId"]
+        self._session_metadata = {
+            key: ready[key] for key in ("sessionId", "workerPid") if key in ready
+        }
+        self._write_session_metadata()
         return ready
+
+    def _write_session_metadata(self):
+        if self.session_id is None:
+            return
+        self.agent.logs_dir.mkdir(parents=True, exist_ok=True)
+        metadata = {**self._session_metadata, "sessionId": self.session_id}
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=self.agent.logs_dir, delete=False
+        ) as output:
+            json.dump(metadata, output)
+        Path(output.name).replace(self.agent.logs_dir / "acp-session.json")
+
+    async def _sync_session_artifacts(self, *, source=None):
+        source = source or self.agent.interaction_session_logs_dir
+        target = self.agent.logs_dir / "sessions"
+        self._write_session_metadata()
+        validate_output_path(target, self.agent.logs_dir)
+        if self.environment.is_path_mounted(source, target):
+            await self.environment.prepare_logs_for_host()
+            # Converters may glob directly beneath an SDK-specific root, so
+            # rglob's refusal to recurse directory links is not sufficient.
+            for path in target.rglob("*"):
+                if path.is_symlink() and (path.is_dir() or path.suffix == ".jsonl"):
+                    return False
+            return any(path.is_file() for path in target.rglob("*.jsonl"))
+        available = await self.environment.exec(
+            command=f"test -d {shlex.quote(source.as_posix())}", timeout_sec=10
+        )
+        if available.return_code == 1 and not (available.stderr or available.stdout):
+            return False
+        if available.return_code != 0:
+            raise RuntimeError("Could not inspect native ACP transcript directory")
+        with tempfile.TemporaryDirectory(prefix="harbor-acp-transcripts-") as directory:
+            downloaded = Path(directory) / "download"
+            downloaded.mkdir()
+            await self.environment.download_dir(source.as_posix(), downloaded)
+            snapshot = Path(directory) / "sessions"
+            snapshot.mkdir()
+            # SDK state/debug links are not owned by the transcript cache.
+            # Keep the same regular-JSONL input contract as live SSH streaming.
+            for path in downloaded.rglob("*.jsonl"):
+                if path.is_symlink() or not path.is_file():
+                    continue
+                validate_output_path(path, downloaded)
+                destination = snapshot / path.relative_to(downloaded)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, destination)
+            transcripts = {
+                path.relative_to(snapshot)
+                for path in snapshot.rglob("*.jsonl")
+                if path.is_file()
+            }
+            validate_directory_copy(snapshot, target)
+            for path in target.rglob("*.jsonl"):
+                if not path.is_dir() and path.relative_to(target) not in transcripts:
+                    path.unlink()
+            shutil.copytree(snapshot, target, symlinks=True, dirs_exist_ok=True)
+            return bool(transcripts)
 
     async def request(self, action, **values):
         if not self.session_id or self.closed:
@@ -138,48 +204,26 @@ class PersistentACP:
             raise failure
 
     async def _populate_usage(self, context):
-        await self.environment.download_dir(
-            "/logs/agent/sessions", self.agent.logs_dir / "sessions"
-        )
-        cumulative = AgentContext()
-        self.agent.populate_context_post_run(cumulative)
-        cumulative.model_usage = load_model_usage_from_trajectory(
-            self.agent.logs_dir / "trajectory.json"
-        )
-
-        def delta(value, previous):
-            if value is None:
-                return None
-            return (
-                value - previous
-                if previous is not None and value >= previous
-                else value
+        available = await self._sync_session_artifacts()
+        cumulative = (
+            self.agent.collect_interaction_usage()
+            if available
+            else AgentContext(
+                model_usage={},
+                metadata={"usage_unavailable": "native_session_logs_missing"},
             )
+        )
 
+        usage = self._usage.advance(cumulative, session_id=self.session_id)
         for field in (
             "n_input_tokens",
             "n_cache_tokens",
             "n_output_tokens",
             "cost_usd",
+            "model_usage",
         ):
-            setattr(
-                context,
-                field,
-                delta(getattr(cumulative, field), getattr(self._usage_totals, field)),
-            )
-        if cumulative.model_usage is not None:
-            context.model_usage = {}
-            for name, usage in cumulative.model_usage.items():
-                previous = (self._usage_totals.model_usage or {}).get(
-                    name, ModelUsage()
-                )
-                context.model_usage[name] = ModelUsage.model_validate(
-                    {
-                        key: delta(value, getattr(previous, key))
-                        for key, value in usage.model_dump().items()
-                    }
-                )
-        self._usage_totals = cumulative
+            setattr(context, field, getattr(usage, field))
+        context.metadata = {**(context.metadata or {}), **(usage.metadata or {})}
 
     async def close(self, aborted=False):
         if self.closed:
@@ -197,10 +241,14 @@ class PersistentACP:
             finally:
                 await self.agent.acp_teardown(self.environment)
             if self.session_id:
-                await self.environment.download_dir(
-                    "/logs/agent/sessions", self.agent.logs_dir / "sessions"
+                available = await self._sync_session_artifacts(
+                    source=self.agent.environment_logs_dir / "sessions"
                 )
-                trajectory = self.agent.convert_trajectory(self.agent.logs_dir)
+                trajectory = (
+                    self.agent.convert_trajectory(self.agent.logs_dir)
+                    if available
+                    else None
+                )
                 if trajectory is not None:
                     (self.agent.logs_dir / "trajectory.json").write_text(
                         json.dumps(

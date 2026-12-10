@@ -1,10 +1,9 @@
 from typing import override
+from uuid import UUID
 
-from harbor.agents.installed.base import NonZeroAgentExitCodeError
 from harbor.models.task.task import Task
 from harbor.models.trial.config import TrialConfig
 from harbor.tasks.client import TaskDownloadResult
-from harbor.trial.errors import AgentTimeoutError
 from harbor.trial.single_environment import SingleEnvironmentTrial
 
 
@@ -17,6 +16,7 @@ class SingleStepTrial(SingleEnvironmentTrial):
         *,
         _task: Task | None = None,
         _task_download_result: TaskDownloadResult,
+        _trial_id: UUID | None = None,
     ):
         if _task is not None and (
             _task.has_steps or _task.config.interaction is not None
@@ -25,7 +25,10 @@ class SingleStepTrial(SingleEnvironmentTrial):
                 "SingleStepTrial requires a task without steps or interaction."
             )
         super().__init__(
-            config, _task=_task, _task_download_result=_task_download_result
+            config,
+            _task=_task,
+            _task_download_result=_task_download_result,
+            _trial_id=_trial_id,
         )
 
     @override
@@ -38,7 +41,7 @@ class SingleStepTrial(SingleEnvironmentTrial):
                 user=self.task.config.agent.user,
                 load=self._load_trajectory is not None,
             )
-        except (AgentTimeoutError, NonZeroAgentExitCodeError) as exc:
+        except Exception as exc:
             self._record_exception(exc)
         finally:
             await self._sync_agent_output(self.result)

@@ -2,7 +2,10 @@ name: N2A Harbor Fork
 
 on:
   push:
-    branches: ["codex/official-history", "codex/official-history-pr"]
+    branches:
+      - codex/official-history
+      - codex/official-history-pr
+      - codex/upstream-main-20261210
   pull_request:
   workflow_dispatch:
 
@@ -35,7 +38,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@v8.1.0
         with:
-          version: "0.11.8"
+          version: "0.13.13"
           enable-cache: true
           cache-suffix: n2a-fork-py312
       - name: Install frozen development dependencies
@@ -65,7 +68,7 @@ jobs:
                   raise RuntimeError(f"Unexpected N2A import: {package}")
           print("Imported", SingleStepTrial.__name__, MultiStepTrial.__name__, ScenarioTrial.__name__)
           PY
-      - name: Run the verified 226-test fork acceptance suite
+      - name: Run the fork acceptance suite
         run: >-
           uv run --frozen pytest
           tests/unit/trial/
@@ -78,4 +81,12 @@ jobs:
           tests/unit/agents/installed/test_openclaw.py
           tests/unit/agents/installed/test_openclaw_interaction.py
           tests/unit/agents/installed/test_persistent_acp.py
+          tests/unit/agents/installed/test_interaction_usage.py
+          tests/unit/agents/installed/test_usage_gaps.py
+          tests/unit/agents/installed/test_acp_artifact_sync.py
+          tests/unit/agents/installed/test_acp_transcript_links.py
+          tests/unit/utils/test_cumulative_usage.py
           tests/unit/utils/test_private_exec.py
+          tests/unit/llms/test_chat.py
+          tests/unit/llms/test_lite_llm.py
+          tests/unit/agents/terminus_2/
