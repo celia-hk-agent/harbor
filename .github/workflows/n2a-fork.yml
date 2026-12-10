@@ -83,6 +83,7 @@ jobs:
           tests/unit/agents/installed/test_persistent_acp.py
           tests/unit/agents/installed/test_interaction_usage.py
           tests/unit/agents/installed/test_usage_gaps.py
+          tests/unit/agents/installed/test_acp_artifact_sync.py
           tests/unit/utils/test_cumulative_usage.py
           tests/unit/utils/test_private_exec.py
           tests/unit/llms/test_chat.py

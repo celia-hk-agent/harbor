@@ -4,10 +4,12 @@ The interaction driver owns admission; this helper only owns transport/lifecycle
 """
 
 import json
+import shlex
 import tempfile
 import uuid
 from pathlib import Path
 
+from harbor.models.agent.context import AgentContext
 from harbor.utils.cumulative_usage import CumulativeUsageTracker
 from harbor.utils.private_exec import private_exec
 
@@ -28,6 +30,7 @@ class PersistentACP:
         self.session_id = None
         self.closed = False
         self._usage = CumulativeUsageTracker()
+        self._session_metadata = {}
 
     async def upload(self, name, value):
         with tempfile.TemporaryDirectory() as temporary:
@@ -93,7 +96,39 @@ class PersistentACP:
             )
         )
         self.session_id = ready["sessionId"]
+        self._session_metadata = {
+            key: ready[key] for key in ("sessionId", "workerPid") if key in ready
+        }
+        self._write_session_metadata()
         return ready
+
+    def _write_session_metadata(self):
+        if self.session_id is None:
+            return
+        self.agent.logs_dir.mkdir(parents=True, exist_ok=True)
+        metadata = {**self._session_metadata, "sessionId": self.session_id}
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=self.agent.logs_dir, delete=False
+        ) as output:
+            json.dump(metadata, output)
+        Path(output.name).replace(self.agent.logs_dir / "acp-session.json")
+
+    async def _sync_session_artifacts(self, *, source=None):
+        source = source or self.agent.interaction_session_logs_dir
+        target = self.agent.logs_dir / "sessions"
+        self._write_session_metadata()
+        if self.environment.is_path_mounted(source, target):
+            await self.environment.prepare_logs_for_host()
+            return target.is_dir()
+        available = await self.environment.exec(
+            command=f"test -d {shlex.quote(source.as_posix())}", timeout_sec=10
+        )
+        if available.return_code == 1 and not (available.stderr or available.stdout):
+            return False
+        if available.return_code != 0:
+            raise RuntimeError("Could not inspect native ACP transcript directory")
+        await self.environment.download_dir(source.as_posix(), target)
+        return True
 
     async def request(self, action, **values):
         if not self.session_id or self.closed:
@@ -137,10 +172,15 @@ class PersistentACP:
             raise failure
 
     async def _populate_usage(self, context):
-        await self.environment.download_dir(
-            "/logs/agent/sessions", self.agent.logs_dir / "sessions"
+        available = await self._sync_session_artifacts()
+        cumulative = (
+            self.agent.collect_interaction_usage()
+            if available
+            else AgentContext(
+                model_usage={},
+                metadata={"usage_unavailable": "native_session_logs_missing"},
+            )
         )
-        cumulative = self.agent.collect_interaction_usage()
 
         usage = self._usage.advance(cumulative, session_id=self.session_id)
         for field in (
@@ -169,10 +209,14 @@ class PersistentACP:
             finally:
                 await self.agent.acp_teardown(self.environment)
             if self.session_id:
-                await self.environment.download_dir(
-                    "/logs/agent/sessions", self.agent.logs_dir / "sessions"
+                available = await self._sync_session_artifacts(
+                    source=self.agent.environment_logs_dir / "sessions"
                 )
-                trajectory = self.agent.convert_trajectory(self.agent.logs_dir)
+                trajectory = (
+                    self.agent.convert_trajectory(self.agent.logs_dir)
+                    if available
+                    else None
+                )
                 if trajectory is not None:
                     (self.agent.logs_dir / "trajectory.json").write_text(
                         json.dumps(

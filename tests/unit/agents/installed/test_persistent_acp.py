@@ -1,8 +1,9 @@
 """Resident interaction delegation and response correlation."""
 
 import os
+from pathlib import PurePosixPath
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -10,7 +11,15 @@ from harbor.agents.installed.persistent_acp import PersistentACP
 from harbor.agents.installed.codex import Codex
 from harbor.agents.installed.claude_code import ClaudeCode
 from harbor.models.agent.context import AgentContext
+from harbor.environments.base import ExecResult
 from harbor.agents.installed.openclaw import OpenClaw
+
+
+def artifact_environment():
+    environment = AsyncMock()
+    environment.is_path_mounted = Mock(return_value=False)
+    environment.exec.return_value = ExecResult(return_code=0)
+    return environment
 
 
 def collected(populate):
@@ -103,9 +112,11 @@ async def test_session_reports_current_turn_usage_from_native_cumulative_totals(
         )
 
     agent = SimpleNamespace(
-        logs_dir=tmp_path, collect_interaction_usage=lambda: collected(populate)
+        logs_dir=tmp_path,
+        interaction_session_logs_dir=PurePosixPath("/logs/agent/sessions"),
+        collect_interaction_usage=lambda: collected(populate),
     )
-    environment = AsyncMock()
+    environment = artifact_environment()
     session = PersistentACP(agent, environment)
     session.session_id = "one-session"
     session.request = AsyncMock(
@@ -149,10 +160,11 @@ async def test_failed_startup_keeps_original_error_if_cleanup_also_fails(
     ],
 )
 async def test_rejects_unrelated_or_incomplete_receipt(change, tmp_path):
-    environment = AsyncMock()
+    environment = artifact_environment()
     session = PersistentACP(
         SimpleNamespace(
             logs_dir=tmp_path,
+            interaction_session_logs_dir=PurePosixPath("/logs/agent/sessions"),
             collect_interaction_usage=lambda: AgentContext(model_usage={}),
         ),
         environment,
@@ -169,7 +181,13 @@ async def test_rejects_unrelated_or_incomplete_receipt(change, tmp_path):
     session.upload = upload
     with pytest.raises(RuntimeError):
         await session.run("input", AgentContext())
-    assert environment.exec.await_count == 1
+    assert (
+        sum(
+            "/worker.py relay " in call.kwargs["command"]
+            for call in environment.exec.await_args_list
+        )
+        == 1
+    )
 
 
 @pytest.mark.asyncio
@@ -351,9 +369,11 @@ async def test_failed_correlated_receipt_keeps_usage_without_double_counting(tmp
 
     session = PersistentACP(
         SimpleNamespace(
-            logs_dir=tmp_path, collect_interaction_usage=lambda: collected(populate)
+            logs_dir=tmp_path,
+            interaction_session_logs_dir=PurePosixPath("/logs/agent/sessions"),
+            collect_interaction_usage=lambda: collected(populate),
         ),
-        AsyncMock(),
+        artifact_environment(),
     )
     session.request = AsyncMock(
         side_effect=[

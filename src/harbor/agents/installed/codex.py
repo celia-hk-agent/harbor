@@ -904,7 +904,14 @@ class Codex(BaseInstalledAgent, ACPAgentMixin):
 
     @property
     @override
+    def interaction_session_logs_dir(self) -> PurePosixPath:
+        return self._REMOTE_ACP_CODEX_HOME / "sessions"
+
+    @property
+    @override
     def remote_session_logs_dir(self) -> PurePosixPath:
+        if self._persistent_acp is not None:
+            return self.interaction_session_logs_dir
         return self._REMOTE_CODEX_HOME / "sessions"
 
     @override

@@ -374,6 +374,11 @@ class BaseInstalledAgent(BaseAgent, ABC):
         """Convert downloaded native logs without updating run results."""
         return None
 
+    @property
+    def interaction_session_logs_dir(self) -> PurePosixPath:
+        """Live native transcripts for a resident interaction, before teardown."""
+        return self.environment_logs_dir / "sessions"
+
     def collect_interaction_usage(self) -> AgentContext:
         """Read cumulative native-session usage without advancing CLI resume state.
 

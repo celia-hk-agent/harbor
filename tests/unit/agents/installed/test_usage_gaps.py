@@ -10,6 +10,7 @@ from harbor.agents.installed.codex import Codex
 from harbor.agents.installed.persistent_acp import PersistentACP
 from harbor.environments.base import ExecResult
 from harbor.models.agent.context import AgentContext
+from tests.unit.agents.installed.test_persistent_acp import artifact_environment
 
 
 @pytest.mark.parametrize("mode", ["acp", "hermes-resident", "hermes-oneshot"])
@@ -32,7 +33,7 @@ async def test_known_gap_recovery_never_recounts_first_turn(
             "estimated_cost_usd": 0.3,
         },
     ]
-    env = AsyncMock()
+    env = artifact_environment()
     if mode == "acp":
         agent = Codex(logs_dir=tmp_path, model_name="openai/test")
         snapshots = iter(
