@@ -43,6 +43,7 @@ from harbor.utils.env import parse_bool_env_value
 from harbor.utils.path_safety import validate_output_path
 from harbor.utils.scripts import (
     ensure_acp_node_command,
+    ensure_npm_package_command,
     pinned_bin_wrapper_command,
     safe_bin_symlink_command,
 )
@@ -538,9 +539,16 @@ class Codex(BaseInstalledAgent, ACPAgentMixin):
                 '_hb_codex="$(command -v codex 2>/dev/null || true)"; '
                 'if [ -z "$_hb_codex" ]; then '
                 'echo "Could not locate the installed Codex binary for ACP mode" >&2; '
-                "exit 1; fi; " + ensure_acp_node_command() + " && npm install -g "
-                f"@agentclientprotocol/codex-acp@{self.CODEX_ACP_VERSION} && "
-                'echo "${_hb_system_node:-none}:$(command -v node)'
+                "exit 1; fi; "
+                + ensure_acp_node_command()
+                + " && "
+                + ensure_npm_package_command(
+                    "@agentclientprotocol/codex-acp",
+                    self.CODEX_ACP_VERSION,
+                    "codex-acp",
+                )
+                + " && "
+                + 'echo "${_hb_system_node:-none}:$(command -v node)'
                 ':$(command -v codex-acp):${_hb_codex}"'
             ),
         )
@@ -1688,6 +1696,9 @@ class Codex(BaseInstalledAgent, ACPAgentMixin):
     async def run(
         self, instruction: str, environment: BaseEnvironment, context: AgentContext
     ) -> None:
+        if interaction := getattr(self, "_persistent_acp", None):
+            await interaction.run(instruction, context)
+            return
         escaped_instruction = shlex.quote(instruction)
 
         if not self.model_name:

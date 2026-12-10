@@ -268,6 +268,14 @@ class BaseAgent(ABC):
         resolved = self._resolve_env(key, *alternatives)
         return resolved[1] if resolved else None
 
+    def get_environment_variable(self, key: str, *alternatives: str) -> str | None:
+        """Resolve driver configuration with the agent's runtime precedence.
+
+        Explicit ``extra_env`` values take precedence over the host environment.
+        Callers must not write returned credentials to task logs or metadata.
+        """
+        return self._get_env(key, *alternatives)
+
     def _get_env_prefixed(self, prefix: str) -> dict[str, str]:
         """Get prefixed values using the same environment precedence."""
         result: dict[str, str] = {}

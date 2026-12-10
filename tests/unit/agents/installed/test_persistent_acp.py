@@ -1,0 +1,255 @@
+"""Resident interaction delegation and response correlation."""
+
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from harbor.agents.installed.persistent_acp import PersistentACP
+from harbor.agents.installed.codex import Codex
+from harbor.agents.installed.claude_code import ClaudeCode
+from harbor.models.agent.context import AgentContext
+from harbor.agents.installed.openclaw import OpenClaw
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "agent_type,model",
+    [
+        (Codex, "openai/model"),
+        (ClaudeCode, "anthropic/model"),
+        (OpenClaw, "openai/model"),
+    ],
+)
+async def test_run_and_resume_use_same_resident_connection(
+    tmp_path, monkeypatch, agent_type, model
+):
+    agent = agent_type(logs_dir=tmp_path, model_name=model)
+    monkeypatch.setattr(PersistentACP, "start", AsyncMock())
+    resident = await agent.start_interaction(AsyncMock(), mcp_servers=[])
+    resident.run = AsyncMock()
+    environment = AsyncMock()
+    await agent.run("first input", environment, AgentContext())
+    await agent.resume("second input", environment, AgentContext())
+    assert [c.args[0] for c in resident.run.await_args_list] == [
+        "first input",
+        "second input",
+    ]
+    environment.exec.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_public_start_fences_failed_startup(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        PersistentACP, "start", AsyncMock(side_effect=RuntimeError("launch failed"))
+    )
+    close = AsyncMock()
+    monkeypatch.setattr(PersistentACP, "close", close)
+    agent = Codex(logs_dir=tmp_path, model_name="openai/model")
+    with pytest.raises(RuntimeError, match="launch failed"):
+        await agent.start_interaction(AsyncMock(), mcp_servers=[])
+    close.assert_awaited_once_with(aborted=True)
+    with pytest.raises(RuntimeError, match="only be started once"):
+        await agent.start_interaction(AsyncMock(), mcp_servers=[])
+
+
+def test_public_driver_environment_uses_agent_precedence(tmp_path, monkeypatch):
+    monkeypatch.setenv("MODEL_KEY", "host-value")
+    agent = Codex(logs_dir=tmp_path, extra_env={"MODEL_KEY": "agent-value"})
+    assert agent.get_environment_variable("MODEL_KEY") == "agent-value"
+    assert agent.get_environment_variable("MISSING", "MODEL_KEY") == "agent-value"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"id": "wrong"},
+        {"sessionId": "wrong"},
+        {"ok": False, "stopReason": "max_tokens"},
+    ],
+)
+async def test_rejects_unrelated_or_incomplete_receipt(change):
+    environment = AsyncMock()
+    session = PersistentACP(SimpleNamespace(), environment)
+    session.session_id = "session"
+
+    async def upload(name, value):
+        result = {**value, "sessionId": "session", "ok": True, **change}
+        environment.exec.return_value = SimpleNamespace(
+            return_code=0,
+            stdout="HARBOR_ACP_RESULT=" + __import__("json").dumps(result),
+        )
+
+    session.upload = upload
+    with pytest.raises(RuntimeError):
+        await session.run("input", AgentContext())
+    assert environment.exec.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_worker_reuses_session_and_refuses_fresh_session_after_failure(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    import json
+    import sys
+    from contextlib import asynccontextmanager
+    from types import ModuleType
+    from harbor.agents.installed.acp_session import serve
+
+    conn = SimpleNamespace(
+        initialize=AsyncMock(
+            return_value=SimpleNamespace(auth_methods=[], agent_info={})
+        ),
+        new_session=AsyncMock(return_value=SimpleNamespace(session_id="one-session")),
+        prompt=AsyncMock(
+            side_effect=[
+                SimpleNamespace(stop_reason="end_turn"),
+                SimpleNamespace(stop_reason="max_tokens"),
+            ]
+        ),
+    )
+    process = SimpleNamespace(returncode=None, wait=AsyncMock(side_effect=lambda: None))
+
+    async def wait_forever():
+        await asyncio.Event().wait()
+
+    process.wait = wait_forever
+
+    @asynccontextmanager
+    async def spawn(*args, **kwargs):
+        yield conn, process
+
+    acp = ModuleType("acp")
+    acp.PROTOCOL_VERSION, acp.spawn_agent_process, acp.text_block = (
+        1,
+        spawn,
+        lambda s: s,
+    )
+    schema = ModuleType("acp.schema")
+    schema.ClientCapabilities = lambda: {}
+    runner = ModuleType("acp_runner")
+
+    class Client:
+        def __init__(self, *args):
+            pass
+
+    runner.HarborAcpClient, runner._jsonable = Client, lambda value: value
+    for key, module in [("acp", acp), ("acp.schema", schema), ("acp_runner", runner)]:
+        monkeypatch.setitem(sys.modules, key, module)
+    import tempfile
+    from pathlib import Path
+
+    temporary = tempfile.TemporaryDirectory(dir="/tmp", prefix="acp-")
+    tmp_path = Path(temporary.name)
+    (tmp_path / "config.json").write_text(
+        json.dumps({"command": ["fake-agent"], "mcpServers": []})
+    )
+    task = asyncio.create_task(serve(tmp_path, tmp_path))
+
+    async def request(action, key, text="input"):
+        reader, writer = await asyncio.open_unix_connection(
+            tmp_path / "connection.sock"
+        )
+        writer.write(
+            (json.dumps({"action": action, "id": key, "text": text}) + "\n").encode()
+        )
+        await writer.drain()
+        result = json.loads(await reader.readline())
+        writer.close()
+        await writer.wait_closed()
+        return result
+
+    try:
+        async with asyncio.timeout(3):
+            while not (tmp_path / "ready.json").exists():
+                await asyncio.sleep(0.01)
+        assert (await request("prompt", "first"))["ok"] is True
+        assert not (tmp_path / "active.json").exists()
+        assert (await request("prompt", "second"))["stopReason"] == "max_tokens"
+        assert (await request("prompt", "third"))["ok"] is False
+        assert conn.new_session.await_count == 1
+        assert conn.prompt.await_count == 2
+        assert (await request("shutdown", "close"))["ok"] is True
+        await asyncio.wait_for(task, 3)
+    finally:
+        if not task.done():
+            task.cancel()
+
+
+def test_stop_includes_sanitized_mcp_children_without_signaling_other_execs(
+    tmp_path, monkeypatch
+):
+    from pathlib import Path
+    from harbor.agents.installed import acp_session
+
+    for pid, parent, marked in [(100, 1, True), (101, 100, False), (200, 1, False)]:
+        directory = tmp_path / str(pid)
+        directory.mkdir()
+        fields = [str(pid), "(worker)", "S", str(parent)] + ["0"] * 17 + ["123"]
+        (directory / "stat").write_text(" ".join(fields))
+        (directory / "environ").write_bytes(
+            b"HARBOR_ACP_INTERACTION=1\0" if marked else b"PATH=/bin\0"
+        )
+
+    def proc_path(path):
+        assert str(path).startswith("/proc")
+        return tmp_path / str(path).removeprefix("/proc").lstrip("/")
+
+    signaled = []
+
+    def kill(pid, sig):
+        signaled.append(pid)
+        path = tmp_path / str(pid) / "stat"
+        path.write_text(path.read_text().replace(" S ", " Z "))
+
+    monkeypatch.setattr(acp_session, "Path", proc_path)
+    monkeypatch.setattr(acp_session.os, "kill", kill)
+    monkeypatch.setattr(acp_session.time, "sleep", lambda _: None)
+    acp_session.stop_processes()
+    assert set(signaled) == {100, 101}
+    assert (Path(tmp_path) / "200/stat").read_text().split()[2] == "S"
+
+
+@pytest.mark.parametrize(
+    "installed,wrong_binary,install_expected",
+    [("1.2.3", False, False), ("1.2.2", False, True), ("1.2.3", True, True)],
+)
+def test_exact_npm_cache_checks_version_and_resolved_binary(
+    tmp_path, installed, wrong_binary, install_expected
+):
+    import json
+    import os
+    import shutil
+    import subprocess
+    from harbor.utils.scripts import ensure_npm_package_command
+
+    if not shutil.which("node"):
+        pytest.skip("Node is needed to verify the package entrypoint check")
+    package = tmp_path / "modules/@test/agent"
+    package.mkdir(parents=True)
+    (package / "package.json").write_text(
+        json.dumps({"version": installed, "bin": {"agent": "entry.js"}})
+    )
+    (package / "entry.js").write_text("#!/bin/sh\nexit 0\n")
+    (package / "entry.js").chmod(0o755)
+    binary = tmp_path / "bin"
+    binary.mkdir()
+    (binary / "agent").symlink_to(package / "entry.js")
+    if wrong_binary:
+        (binary / "agent").unlink()
+        (binary / "agent").write_text("#!/bin/sh\nexit 0\n")
+        (binary / "agent").chmod(0o755)
+    marker = tmp_path / "installed"
+    npm = binary / "npm"
+    npm.write_text(
+        f'#!/bin/sh\nif [ "$1" = root ]; then printf "%s" "{tmp_path}/modules"; else touch "{marker}"; fi\n'
+    )
+    npm.chmod(0o755)
+    subprocess.run(
+        ["bash", "-c", ensure_npm_package_command("@test/agent", "1.2.3", "agent")],
+        env={**os.environ, "PATH": str(binary) + os.pathsep + os.environ["PATH"]},
+        check=True,
+    )
+    assert marker.exists() is install_expected

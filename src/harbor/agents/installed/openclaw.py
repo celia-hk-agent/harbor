@@ -14,6 +14,7 @@ from harbor.agents.installed.base import (
     BaseInstalledAgent,
     with_prompt_template,
 )
+from harbor.agents.protocols.acp import ACPAgentMixin
 from harbor.agents.options import Cli, InstalledAgentOptions
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
@@ -295,8 +296,8 @@ def _openclaw_container_copy_session_transcript() -> None:
     shutil.copy2(src, dst)
 
 
-def _nvm22(cmd: str) -> str:
-    return f". ~/.nvm/nvm.sh && nvm use 22 && {cmd}"
+def _openclaw_shell(cmd: str) -> str:
+    return f'if [ -s "$HOME/.nvm/nvm.sh" ]; then . "$HOME/.nvm/nvm.sh" && nvm use 24; fi; {cmd}'
 
 
 class OpenClawOptions(InstalledAgentOptions):
@@ -326,7 +327,7 @@ class OpenClawOptions(InstalledAgentOptions):
     )
 
 
-class OpenClaw(BaseInstalledAgent):
+class OpenClaw(BaseInstalledAgent, ACPAgentMixin):
     """
     OpenClaw in Harbor: "openclaw agent --local --json" (stdout is one JSON object).
 
@@ -358,10 +359,12 @@ class OpenClaw(BaseInstalledAgent):
     "failover_retries": optional non-negative int merged into
     "auth.cooldowns.rateLimitedProfileRotations" in the uploaded OpenClaw config.
 
-    https://github.com/openclaw/openclaw - Node 22.16+ or 24.
+    https://github.com/openclaw/openclaw - Node 24.16+ (24.x) or 26.1+.
     """
 
-    capabilities = AgentCapabilities(atif=True, skills=True, mcp_servers=True)
+    capabilities = AgentCapabilities(
+        atif=True, skills=True, mcp_servers=True, resume=True
+    )
     options_model = OpenClawOptions
     options: OpenClawOptions
 
@@ -501,10 +504,16 @@ class OpenClaw(BaseInstalledAgent):
 
     @override
     def get_version_command(self) -> str | None:
-        return _nvm22("openclaw --version")
+        return _openclaw_shell("openclaw --version")
 
     @override
     async def install(self, environment: BaseEnvironment) -> None:
+        # Cached trial images already contain the selected native runtime.
+        probe = await environment.exec(command="openclaw --version")
+        if probe.return_code == 0 and (
+            not self._version or self._version in (probe.stdout or "").split()
+        ):
+            return
         await self.ensure_system_dependencies(environment, ("curl", "ca_certificates"))
         timeout = self._install_exec_timeout_sec
         await self.exec_as_agent(
@@ -521,20 +530,20 @@ class OpenClaw(BaseInstalledAgent):
         await self.exec_as_agent(
             environment,
             command=(
-                'export NVM_DIR="${NVM_DIR:-$HOME/.nvm}" && . "$NVM_DIR/nvm.sh" && nvm install 22'
+                'export NVM_DIR="${NVM_DIR:-$HOME/.nvm}" && . "$NVM_DIR/nvm.sh" && nvm install 24'
             ),
             timeout_sec=timeout,
         )
         await self.exec_as_agent(
             environment,
-            command=_nvm22("node -v && npm -v"),
+            command=_openclaw_shell("node -v && npm -v"),
             timeout_sec=timeout,
         )
         version_spec = f"@{self._version}" if self._version else "@latest"
         oc_pkg = shlex.quote(f"openclaw{version_spec}")
         await self.exec_as_agent(
             environment,
-            command=_nvm22(
+            command=_openclaw_shell(
                 f"npm install -g {oc_pkg} "
                 "--fetch-retries=5 --fetch-retry-mintimeout=20000 "
                 "--fetch-retry-maxtimeout=120000"
@@ -543,8 +552,52 @@ class OpenClaw(BaseInstalledAgent):
         )
         await self.exec_as_agent(
             environment,
-            command=_nvm22("openclaw --version"),
+            command=_openclaw_shell("openclaw --version"),
             timeout_sec=timeout,
+        )
+
+    @override
+    async def acp_install(self, environment: BaseEnvironment) -> None:
+        from harbor.agents.installed.openclaw_interaction import install
+
+        await install(self, environment)
+
+    @override
+    def acp_command(self) -> list[str]:
+        return [
+            "bash",
+            "-lc",
+            'if [ -s "$HOME/.nvm/nvm.sh" ]; then . "$HOME/.nvm/nvm.sh" && nvm use 24 >/dev/null; fi; exec python /tmp/harbor-openclaw/bridge.py',
+        ]
+
+    @override
+    def acp_env(self) -> dict[str, str]:
+        from harbor.agents.installed.openclaw_interaction import runtime_env
+
+        return runtime_env(self)
+
+    acp_startup_timeout = 300
+
+    @property
+    def acp_completion_file(self) -> str:
+        return "/tmp/harbor-acp/native-completion.json"
+
+    @override
+    async def acp_teardown(self, environment: BaseEnvironment) -> None:
+        # The shared ACP process fence has already stopped Gateway and MCP children.
+        await environment.exec(command="rm -rf /tmp/harbor-openclaw", timeout_sec=15)
+
+    @override
+    def convert_trajectory(self, logs_dir: Path) -> Trajectory | None:
+        path = logs_dir / "sessions/openclaw.session.jsonl"
+        steps = openclaw_session_jsonl_to_atif_steps(
+            path, instruction="", model_name=self.model_name or ""
+        )
+        if not steps:
+            return None
+        session = json.loads((logs_dir / "acp-session.json").read_text())
+        return self._trajectory_from_envelope_with_steps(
+            {"meta": {"agentMeta": {"sessionId": session["sessionId"]}}}, steps
         )
 
     @staticmethod
@@ -620,7 +673,8 @@ class OpenClaw(BaseInstalledAgent):
             prov_cfg["models"] = []
 
         if len(prov_cfg["models"]) == 0:
-            prov_cfg["models"] = [{"id": self.model_name, "name": self.model_name}]
+            raw_model = (self.model_name or "").split("/", 1)[-1]
+            prov_cfg["models"] = [{"id": raw_model, "name": raw_model}]
 
     def _build_full_openclaw_config(self) -> dict[str, Any]:
         """Full "openclaw.json" content: setup baseline + task/job overlays."""
@@ -912,6 +966,11 @@ class OpenClaw(BaseInstalledAgent):
         environment: BaseEnvironment,
         context: AgentContext,
     ) -> None:
+        if interaction := getattr(self, "_persistent_acp", None):
+            await interaction.run(instruction, context)
+            return
+        if self._resume:
+            raise RuntimeError("OpenClaw resume requires a resident ACP interaction")
         escaped_instruction = shlex.quote(instruction)
 
         if not self.model_name or "/" not in self.model_name:
@@ -953,7 +1012,7 @@ class OpenClaw(BaseInstalledAgent):
 
         await self.exec_as_agent(
             environment,
-            command=_nvm22(self._SETUP_CLI),
+            command=_openclaw_shell(self._SETUP_CLI),
             env=env,
         )
 
@@ -975,7 +1034,7 @@ class OpenClaw(BaseInstalledAgent):
         cli_flags = self.build_cli_flags()
         cli_flags_arg = (cli_flags + " ") if cli_flags else ""
         command = (
-            ". ~/.nvm/nvm.sh && nvm use 22 && "
+            'if [ -s "$HOME/.nvm/nvm.sh" ]; then . "$HOME/.nvm/nvm.sh" && nvm use 24; fi; '
             f"openclaw agent --local --json {cli_flags_arg}"
             f"--model {shlex.quote(self.model_name)} "
             f"--message {escaped_instruction} "
