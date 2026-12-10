@@ -131,3 +131,70 @@ async def test_no_new_model_usage_is_explicit_and_cannot_backfill_session_totals
     assert second.n_input_tokens == 0
     assert second.model_usage is not None
     assert sum(usage.n_input_tokens for usage in second.model_usage.values()) == 0
+
+
+@pytest.mark.parametrize("failed", [False, True])
+async def test_openclaw_native_jsonl_populates_scalar_and_model_turn_totals(
+    tmp_path, failed
+):
+    import json
+
+    (tmp_path / "sessions").mkdir()
+    (tmp_path / "acp-session.json").write_text(json.dumps({"sessionId": "native"}))
+    path = tmp_path / "sessions" / "openclaw.session.jsonl"
+    rows = []
+
+    def append_turn(text, inputs, cache, outputs):
+        rows.extend(
+            [
+                {
+                    "type": "message",
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "text", "text": text}],
+                    },
+                },
+                {
+                    "type": "message",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "done"}],
+                        "usage": {
+                            "input": inputs,
+                            "cacheRead": cache,
+                            "output": outputs,
+                        },
+                    },
+                },
+            ]
+        )
+        path.write_text("\n".join(map(json.dumps, rows)) + "\n")
+
+    agent = OpenClaw(logs_dir=tmp_path, model_name="openai/model")
+    session = PersistentACP(agent, AsyncMock())
+    receipt = {"id": "turn", "sessionId": "native", "stopReason": "end_turn"}
+    session.request = AsyncMock(
+        side_effect=[
+            receipt,
+            ACPResultError(
+                {"id": "failed", "sessionId": "native", "error": "native failure"}
+            )
+            if failed
+            else receipt,
+        ]
+    )
+    append_turn("first", 10, 3, 2)
+    first = AgentContext()
+    await session.run("first", first)
+    append_turn("second", 15, 2, 3)
+    second = AgentContext()
+    if failed:
+        with pytest.raises(ACPResultError):
+            await session.run("second", second)
+    else:
+        await session.run("second", second)
+    assert [first.n_input_tokens, second.n_input_tokens] == [13, 17]
+    assert [first.n_cache_tokens, second.n_cache_tokens] == [3, 2]
+    assert [first.n_output_tokens, second.n_output_tokens] == [2, 3]
+    assert second.model_usage["openai/model"].n_input_tokens == second.n_input_tokens
+    assert second.cost_usd is None

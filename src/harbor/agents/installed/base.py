@@ -388,21 +388,30 @@ class BaseInstalledAgent(BaseAgent, ABC):
             format_trajectory_json(trajectory.to_json_dict())
         )
         metrics = trajectory.final_metrics
-        if metrics is None:
-            return AgentContext(model_usage=compute_model_usage(trajectory))
-        return AgentContext(
-            n_input_tokens=metrics.total_prompt_tokens,
-            n_cache_tokens=metrics.total_cached_tokens,
-            n_output_tokens=metrics.total_completion_tokens,
-            cost_usd=metrics.total_cost_usd,
-            model_usage=compute_model_usage(trajectory),
+        model_usage = compute_model_usage(trajectory)
+        extra = (metrics.extra or {}) if metrics else {}
+        context = AgentContext(
+            model_usage=model_usage,
             metadata={
-                "cost_source": (metrics.extra or {}).get("cost_source"),
-                "cost_from_cli_result": (metrics.extra or {}).get(
-                    "cost_from_cli_result"
-                ),
+                "cost_source": extra.get("cost_source"),
+                "cost_from_cli_result": extra.get("cost_from_cli_result"),
             },
         )
+        # Native resident transcripts (notably OpenClaw) have per-message usage
+        # but no CLI envelope carrying a final summary. Preserve those totals.
+        for field, metric in (
+            ("n_input_tokens", "total_prompt_tokens"),
+            ("n_cache_tokens", "total_cached_tokens"),
+            ("n_output_tokens", "total_completion_tokens"),
+            ("cost_usd", "total_cost_usd"),
+        ):
+            value = getattr(metrics, metric, None)
+            if value is None and model_usage:
+                values = [getattr(usage, field) for usage in model_usage.values()]
+                if all(item is not None for item in values):
+                    value = sum(values)
+            setattr(context, field, value)
+        return context
 
     CLI_FLAGS: ClassVar[list[CliFlag]] = []
     ENV_VARS: ClassVar[list[EnvVar]] = []
