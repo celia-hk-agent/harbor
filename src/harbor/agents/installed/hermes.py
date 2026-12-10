@@ -28,6 +28,7 @@ from harbor.agents.agent_auth_resolution import (
 from harbor.environments.base import BaseEnvironment
 from harbor.models.model_api_format import ModelApiFormat
 from harbor.models.agent.context import AgentContext
+from harbor.utils.cumulative_usage import CumulativeUsageTracker
 from harbor.models.agent.name import AgentName
 from harbor.models.trajectories import (
     Agent,
@@ -788,25 +789,7 @@ class Hermes(BaseInstalledAgent):
                     native_id = usage.get("session_id")
                     if isinstance(native_id, str) and native_id:
                         self._native_session_id = native_id
-                    # Native session counters are cumulative across resumed turns,
-                    # even though the usage file is emitted once per invocation.
-                    previous = getattr(self, "_native_usage_totals", {})
-                    same_session = previous.get("session_id") == native_id
-                    for field, key in (
-                        ("n_input_tokens", "input_tokens"),
-                        ("n_output_tokens", "output_tokens"),
-                        ("n_cache_tokens", "cache_read_tokens"),
-                        ("cost_usd", "estimated_cost_usd"),
-                    ):
-                        value = usage.get(key)
-                        prior = previous.get(key) if same_session else None
-                        if value is not None:
-                            # A restarted/compacted native session may reset counters.
-                            if prior is not None and value >= prior:
-                                value -= prior
-                            setattr(context, field, value)
-                    if native_id:
-                        self._native_usage_totals = usage
+                    self._populate_native_usage(usage, context)
                 session_filter = (
                     "--session-id " + shlex.quote(self._native_session_id)
                     if self.options.oneshot
@@ -1013,6 +996,33 @@ class Hermes(BaseInstalledAgent):
             raise RuntimeError("Hermes returned a result for a different input")
         return response
 
+    def _populate_native_usage(
+        self, usage: dict[str, Any], context: AgentContext
+    ) -> None:
+        tracker = getattr(self, "_native_usage_tracker", None)
+        if tracker is None:
+            tracker = CumulativeUsageTracker()
+            self._native_usage_tracker = tracker
+        native_id = usage.get("session_id") or getattr(self, "_native_session_id", None)
+        cumulative = AgentContext(
+            n_input_tokens=usage.get("input_tokens"),
+            n_cache_tokens=usage.get("cache_read_tokens"),
+            n_output_tokens=usage.get("output_tokens"),
+            cost_usd=usage.get("estimated_cost_usd"),
+            model_usage={},
+            metadata={"cost_source": usage.get("cost_source", "hermes-estimate")},
+        )
+        added = tracker.advance(cumulative, session_id=native_id)
+        for field in (
+            "n_input_tokens",
+            "n_cache_tokens",
+            "n_output_tokens",
+            "cost_usd",
+            "model_usage",
+        ):
+            setattr(context, field, getattr(added, field))
+        context.metadata = {**(context.metadata or {}), **(added.metadata or {})}
+
     async def _run_persistent(
         self, instruction: str, environment: BaseEnvironment, context: AgentContext
     ) -> None:
@@ -1021,24 +1031,7 @@ class Hermes(BaseInstalledAgent):
         )
         usage = response.get("usage") or {}
         native_id = usage.get("session_id") or getattr(self, "_native_session_id", None)
-        previous = getattr(self, "_native_usage_totals", {})
-        for field, key in (
-            ("n_input_tokens", "input_tokens"),
-            ("n_output_tokens", "output_tokens"),
-            ("n_cache_tokens", "cache_read_tokens"),
-            ("cost_usd", "estimated_cost_usd"),
-        ):
-            value = usage.get(key)
-            prior = (
-                previous.get(key) if previous.get("session_id") == native_id else None
-            )
-            if value is not None:
-                setattr(
-                    context,
-                    field,
-                    value - prior if prior is not None and value >= prior else value,
-                )
-        self._native_usage_totals = {**usage, "session_id": native_id}
+        self._populate_native_usage(usage, context)
         if native_id:
             self._native_session_id = native_id
         context.metadata = {
