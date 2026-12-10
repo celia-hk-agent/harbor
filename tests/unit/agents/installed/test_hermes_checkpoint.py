@@ -1,4 +1,5 @@
 from copy import deepcopy
+import os
 from pathlib import Path
 
 import pytest
@@ -43,7 +44,12 @@ class Gateway:
 def native_helper(monkeypatch):
     # Exercise the pinned SDK's actual CAS/idempotency helper, not a replacement
     # implementation. The SDK is a separately fetched source in this repository.
-    source = Path(__file__).resolve().parents[5] / "hermes-agent"
+    source = Path(
+        os.environ.get(
+            "HARBOR_TEST_HERMES_SOURCE",
+            Path(__file__).resolve().parents[5] / "hermes-agent",
+        )
+    )
     if not source.is_dir():
         pytest.skip("Pinned Hermes source not present")
     monkeypatch.syspath_prepend(str(source))
