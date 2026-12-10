@@ -225,7 +225,9 @@ Native cost totals retain their own pricing basis. If model estimates were
 already reported during a native-cost gap, a later native total cannot report
 that estimate again. The tracker uses the added model estimate or leaves cost
 unknown, then remembers the newly observed native baseline. Missing models and
-model-cost fields keep their own last known baselines. An explicit native
+model-cost fields keep their own last known baselines. If an earlier model is
+missing, the remaining model costs are a partial breakdown: total cost stays
+unknown unless a comparable native total is available. An explicit native
 session-ID change resets all counters. Twelve tracker/wrapper regression cases
 cover gaps, partial reports, model versions, cost-source changes and session
 replacement. Loading the actual pre-fix classes reproduces the duplication in
