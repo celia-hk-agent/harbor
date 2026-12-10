@@ -179,3 +179,37 @@ async def test_destination_parent_link_is_rejected_before_external_write_or_conv
     assert context.n_input_tokens is None
     assert sentinel.read_text() == "unchanged"
     assert sorted(path.name for path in outside.iterdir()) == ["sentinel"]
+
+
+async def test_mounted_converter_root_link_with_decoy_is_unknown_without_external_read(
+    tmp_path, monkeypatch
+):
+    agent = ClaudeCode(logs_dir=tmp_path / "host", model_name="anthropic/model")
+    env = ArtifactEnvironment(tmp_path / "sandbox", agent.logs_dir, True)
+    source, _ = native_transcript(ClaudeCode, env)
+    native = env.remote(source)
+    projects = native / "projects"
+    outside = tmp_path / "external-projects"
+    projects.rename(outside)
+    projects.symlink_to(outside, target_is_directory=True)
+    (native / "decoy.jsonl").write_text("{}\n")
+    inode = native.stat().st_ino
+    original_open = builtins.open
+    external_reads = []
+
+    def guarded_open(path, *args, **kwargs):
+        if not isinstance(path, int) and Path(path).resolve().is_relative_to(outside):
+            external_reads.append(path)
+            raise AssertionError("converter traversed a linked project root")
+        return original_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "open", guarded_open)
+        context = AgentContext()
+        await resident(agent, env).run("observe", context)
+    assert external_reads == []
+    assert context.n_input_tokens is None and context.model_usage == {}
+    assert context.metadata["usage_unavailable"] == "native_session_logs_missing"
+    assert projects.is_symlink() and projects.readlink() == outside
+    assert native.stat().st_ino == inode and env.downloads == []
+    assert (outside / "-app/native.jsonl").is_file()

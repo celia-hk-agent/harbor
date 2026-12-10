@@ -122,10 +122,12 @@ class PersistentACP:
         validate_output_path(target, self.agent.logs_dir)
         if self.environment.is_path_mounted(source, target):
             await self.environment.prepare_logs_for_host()
-            transcripts = list(target.rglob("*.jsonl"))
-            if any(path.is_symlink() for path in transcripts):
-                return False
-            return any(path.is_file() for path in transcripts)
+            # Converters may glob directly beneath an SDK-specific root, so
+            # rglob's refusal to recurse directory links is not sufficient.
+            for path in target.rglob("*"):
+                if path.is_symlink() and (path.is_dir() or path.suffix == ".jsonl"):
+                    return False
+            return any(path.is_file() for path in target.rglob("*.jsonl"))
         available = await self.environment.exec(
             command=f"test -d {shlex.quote(source.as_posix())}", timeout_sec=10
         )
