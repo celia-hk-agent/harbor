@@ -105,7 +105,7 @@ previously verified N2A Harbor fork and remain opt-in unless noted.
 | `agents/protocols/acp.py` | Public resident-session binding and failed-start cleanup | `test_persistent_acp.py` |
 | `agents/installed/hermes.py` | Native provider configuration, preinstalled/finite/persistent modes, correlated receipts, current-turn usage deltas | `test_hermes_cli.py`, `test_hermes_mcp.py`, `test_interaction.py`, `test_hermes_session.py` |
 | `agents/installed/hermes_session.py` | Container-side single native connection, safe checkpoints, no replay after failure | `test_hermes_session.py`, `test_hermes_checkpoint.py` |
-| `agents/installed/persistent_acp.py` | Resident ACP transport, response correlation, fencing, fresh non-mounted transcript snapshots and session export | `test_persistent_acp.py`, `test_acp_artifact_sync.py` |
+| `agents/installed/persistent_acp.py` | Resident ACP transport, response correlation, fencing, regular-JSONL snapshots and session export | `test_persistent_acp.py`, `test_acp_artifact_sync.py`, `test_acp_transcript_links.py` |
 | `agents/installed/acp_session.py` | Container-side ACP connection and serial input admission | `test_persistent_acp.py` |
 | `agents/installed/codex.py` | Exact ACP installer reuse, actual ACP log directory, opt-in resident run/resume | `test_persistent_acp.py`, `test_acp_artifact_sync.py`, real N2A tool smoke |
 | `agents/installed/claude_code.py` | Exact ACP installer reuse and opt-in resident run/resume | `test_persistent_acp.py` |
@@ -125,7 +125,7 @@ previously verified N2A Harbor fork and remain opt-in unless noted.
 
 Test additions are `agents/installed/test_hermes_checkpoint.py`,
 `test_hermes_session.py`, `test_openclaw_interaction.py`, `test_persistent_acp.py`,
-`test_interaction_usage.py`, `test_interaction.py`, `trial/test_scenario.py`,
+`test_interaction_usage.py`, `test_acp_transcript_links.py`, `test_interaction.py`, `trial/test_scenario.py`,
 `trial/test_scenario_upstream.py`, `test_acp_artifact_sync.py`,
 `utils/test_cumulative_usage.py`, and `utils/test_private_exec.py`.
 `test_single_step_trial.py` patches the moved verifier helper at its new owner;
@@ -162,9 +162,12 @@ checked-out public Hermes SDK is fixed to
 `ca069e12239a2c8d13887ac9f983557d00bdcfd2` and selected with
 `HARBOR_TEST_HERMES_SOURCE` before pytest starts.
 
-At source `3818119e`, the exact fork CI commands passed **893 tests**, with one
-Linux-only native watcher test skipped on macOS. [GitHub CI](https://github.com/celia-hk-agent/harbor/actions/runs/48497306997)
-passed **894 tests** on Linux/Python 3.12. The 69 earlier upgrade cases cover reserved UUIDs
+At runtime source `19e3615c`, the exact fork CI commands passed **900 tests**,
+with one Linux-only native watcher test skipped on macOS. The earlier
+[GitHub CI](https://github.com/celia-hk-agent/harbor/actions/runs/48498377077)
+passed 894 tests for the preceding 381 runtime source (1bbe documentation head).
+Final cloud and real-model results are tracked in workspace verification.
+The 69 earlier upgrade cases cover reserved UUIDs
 for all three Trial classes, grading overrides, sleep-aware/zero deadlines,
 two-turn recording and failure with viewer reads, mounted/non-mounted final
 logs with live streaming disabled, per-turn web policy, usage deltas, pricing
@@ -187,7 +190,7 @@ node IDs exactly match the unchanged-official baseline, with no additional
 failure. This full run includes gap accounting and stateless Responses repairs.
 Its exact comparison is `.audit/final-full-baseline-comparison.json`. It predates
 12 later native transcript layout/snapshot regression cases; those changes have
-the final 893-test focused run and real Codex/OpenClaw tool smokes. The full run
+the final focused run and real Codex/OpenClaw tool smokes. The full run
 is not relabeled as a run of the final source commit.
 
 Both full-project type checks report the same **30 diagnostics**: 29 unresolved
@@ -334,13 +337,22 @@ performance benchmark.
 
 Persistent ACP writes the verified ready session ID and worker PID to its host
 metadata before the first turn. Codex reads the actual ACP home session tree.
-For non-mounted environments, each collection downloads into a fresh snapshot
-and removes cached JSONL absent from that successful snapshot before conversion.
-Mounted source trees are read in place and are never deleted or copied onto
-themselves. An empty source means unknown usage, not a replay of the prior host
-transcript. Recovery preserves cumulative baselines and marks the observation
-gap. Regression tests use minimal synthetic native JSONL, with real converters;
-raw experiment transcripts remain ignored.
+For non-mounted environments, each collection downloads into a fresh snapshot,
+curates regular JSONL files and removes cached transcripts absent from that
+successful snapshot before conversion. SDK settings, state and debug pointers
+are not owned by the per-turn transcript cache. The final role-log collection
+retains the SDK's full logs, including `debug/latest`; repeated per-turn capture
+and close do not copy that pointer over an existing host link. The upstream
+path safety checks remain unchanged. Mounted trees are read in place and are
+never deleted or copied onto themselves; linked transcript files or directories
+make usage unavailable rather than being followed by an SDK converter.
+
+An empty source means unknown usage, not a replay of the prior host transcript.
+Recovery preserves cumulative baselines and marks the observation gap.
+Regression tests use minimal synthetic native JSONL with real converters;
+raw experiment transcripts remain ignored. Independent review of 19e passed
+19 artifact/link cases and two additional repeated-close fixtures, including
+unchanged mounted source entries and final full-log collection.
 
 Final independent-wheel, official task, original N2A 7/7, dynamic scenario and
 real engine results are recorded by actual commit in the
