@@ -246,3 +246,76 @@ async def test_transcript_probe_transport_error_is_not_misreported_as_missing(tm
     with pytest.raises(RuntimeError, match="Could not inspect native ACP transcript"):
         await session.run("input", AgentContext())
     assert env.downloads == []
+
+
+@pytest.mark.parametrize("mounted", [False, True])
+async def test_empty_native_directory_cannot_reuse_cached_transcript(tmp_path, mounted):
+    from harbor.agents.installed.persistent_acp import PersistentACP
+
+    agent_type = OpenClaw if mounted else Codex
+    agent = agent_type(logs_dir=tmp_path / "host", model_name="openai/model")
+    env = ArtifactEnvironment(tmp_path / "sandbox", agent.logs_dir, mounted)
+    source, expected = native_transcript(agent_type, env)
+    source_dir = env.remote(source)
+    inode = source_dir.stat().st_ino
+    session = PersistentACP(agent, env)
+    session.session_id = "native"
+    session.request = AsyncMock(
+        return_value={"id": "turn", "sessionId": "native", "stopReason": "end_turn"}
+    )
+    first = AgentContext()
+    await session.run("first", first)
+    for path in source_dir.rglob("*.jsonl"):
+        path.unlink()
+    missing = AgentContext()
+    await session.run("empty", missing)
+    assert missing.n_input_tokens is None
+    assert missing.model_usage == {}
+    assert missing.metadata["usage_unavailable"] == "native_session_logs_missing"
+    assert source_dir.stat().st_ino == inode
+    assert not list((agent.logs_dir / "sessions").rglob("*.jsonl"))
+    native_transcript(agent_type, env)
+    if agent_type is Codex:
+        rows = [
+            _rollout_meta("native"),
+            _rollout_message("restored"),
+            _rollout_tokens(30, 6, cached=3),
+        ]
+        path = source_dir / "2026/12/10/rollout.jsonl"
+    else:
+        path = source_dir / "openclaw.session.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        rows[-1]["message"]["usage"] = {"input": 27, "cacheRead": 3, "output": 6}
+    path.write_text("\n".join(map(json.dumps, rows)) + "\n")
+    recovered = AgentContext()
+    await session.run("restored", recovered)
+    assert first.n_input_tokens == expected
+    assert recovered.n_input_tokens == 30 - expected
+    assert "n_input_tokens" in recovered.metadata["usage_spans_gap"]
+    if mounted:
+        assert env.downloads == []
+
+
+async def test_nonmounted_cache_removes_deleted_jsonl_when_other_transcripts_remain(
+    tmp_path,
+):
+    from harbor.agents.installed.persistent_acp import PersistentACP
+
+    agent = OpenClaw(logs_dir=tmp_path / "host", model_name="openai/model")
+    env = ArtifactEnvironment(tmp_path / "sandbox", agent.logs_dir, False)
+    source, _ = native_transcript(OpenClaw, env)
+    obsolete = env.remote(source) / "obsolete.jsonl"
+    obsolete.write_text("{}\n")
+    session = PersistentACP(agent, env)
+    session.session_id = "native"
+    session.request = AsyncMock(
+        return_value={"id": "turn", "sessionId": "native", "stopReason": "end_turn"}
+    )
+    await session.run("first", AgentContext())
+    assert (agent.logs_dir / "sessions/obsolete.jsonl").exists()
+    obsolete.unlink()
+    current = AgentContext()
+    await session.run("second", current)
+    assert not (agent.logs_dir / "sessions/obsolete.jsonl").exists()
+    assert (agent.logs_dir / "sessions/openclaw.session.jsonl").exists()
+    assert current.n_input_tokens == 0  # current native file is unchanged, not stale

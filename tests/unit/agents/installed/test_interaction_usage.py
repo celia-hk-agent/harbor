@@ -61,7 +61,7 @@ async def test_native_cumulative_collector_is_differenced_once_and_keeps_failed_
     )
     post_run = Mock(side_effect=AssertionError("CLI resume collector must not run"))
     monkeypatch.setattr(agent, "populate_context_post_run", post_run)
-    session = PersistentACP(agent, artifact_environment())
+    session = PersistentACP(agent, artifact_environment(tmp_path))
     receipt = {"id": "turn", "sessionId": "same", "stopReason": "end_turn"}
     session.request = AsyncMock(
         side_effect=[
@@ -102,7 +102,7 @@ async def test_cost_source_change_uses_turn_estimate_then_new_comparable_totals(
             ]
         ),
     )
-    session = PersistentACP(agent, artifact_environment())
+    session = PersistentACP(agent, artifact_environment(tmp_path))
     session.request = AsyncMock(
         return_value={"id": "turn", "sessionId": "same", "stopReason": "end_turn"}
     )
@@ -122,7 +122,7 @@ async def test_no_new_model_usage_is_explicit_and_cannot_backfill_session_totals
     monkeypatch.setattr(
         agent, "convert_trajectory", Mock(return_value=trajectory([10]))
     )
-    session = PersistentACP(agent, artifact_environment())
+    session = PersistentACP(agent, artifact_environment(tmp_path))
     session.request = AsyncMock(
         return_value={"id": "turn", "sessionId": "same", "stopReason": "end_turn"}
     )
@@ -172,7 +172,7 @@ async def test_openclaw_native_jsonl_populates_scalar_and_model_turn_totals(
         path.write_text("\n".join(map(json.dumps, rows)) + "\n")
 
     agent = OpenClaw(logs_dir=tmp_path, model_name="openai/model")
-    session = PersistentACP(agent, artifact_environment())
+    session = PersistentACP(agent, artifact_environment(tmp_path))
     receipt = {"id": "turn", "sessionId": "native", "stopReason": "end_turn"}
     session.request = AsyncMock(
         side_effect=[

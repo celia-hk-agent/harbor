@@ -33,7 +33,7 @@ async def test_known_gap_recovery_never_recounts_first_turn(
             "estimated_cost_usd": 0.3,
         },
     ]
-    env = artifact_environment()
+    env = artifact_environment(tmp_path)
     if mode == "acp":
         agent = Codex(logs_dir=tmp_path, model_name="openai/test")
         snapshots = iter(

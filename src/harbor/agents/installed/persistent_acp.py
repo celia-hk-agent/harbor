@@ -5,6 +5,7 @@ The interaction driver owns admission; this helper only owns transport/lifecycle
 
 import json
 import shlex
+import shutil
 import tempfile
 import uuid
 from pathlib import Path
@@ -12,6 +13,7 @@ from pathlib import Path
 from harbor.models.agent.context import AgentContext
 from harbor.utils.cumulative_usage import CumulativeUsageTracker
 from harbor.utils.private_exec import private_exec
+from harbor.utils.path_safety import validate_directory_copy, validate_output_path
 
 DIRECTORY = "/tmp/harbor-acp"
 
@@ -119,7 +121,7 @@ class PersistentACP:
         self._write_session_metadata()
         if self.environment.is_path_mounted(source, target):
             await self.environment.prepare_logs_for_host()
-            return target.is_dir()
+            return any(path.is_file() for path in target.rglob("*.jsonl"))
         available = await self.environment.exec(
             command=f"test -d {shlex.quote(source.as_posix())}", timeout_sec=10
         )
@@ -127,8 +129,22 @@ class PersistentACP:
             return False
         if available.return_code != 0:
             raise RuntimeError("Could not inspect native ACP transcript directory")
-        await self.environment.download_dir(source.as_posix(), target)
-        return True
+        with tempfile.TemporaryDirectory(prefix="harbor-acp-transcripts-") as directory:
+            snapshot = Path(directory) / "sessions"
+            snapshot.mkdir()
+            await self.environment.download_dir(source.as_posix(), snapshot)
+            transcripts = {
+                path.relative_to(snapshot)
+                for path in snapshot.rglob("*.jsonl")
+                if path.is_file()
+            }
+            validate_output_path(target, self.agent.logs_dir)
+            validate_directory_copy(snapshot, target)
+            for path in target.rglob("*.jsonl"):
+                if not path.is_dir() and path.relative_to(target) not in transcripts:
+                    path.unlink()
+            shutil.copytree(snapshot, target, symlinks=True, dirs_exist_ok=True)
+            return bool(transcripts)
 
     async def request(self, action, **values):
         if not self.session_id or self.closed:

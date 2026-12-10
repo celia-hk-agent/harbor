@@ -1,6 +1,7 @@
 """Resident interaction delegation and response correlation."""
 
 import os
+import shutil
 from pathlib import PurePosixPath
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -15,10 +16,20 @@ from harbor.environments.base import ExecResult
 from harbor.agents.installed.openclaw import OpenClaw
 
 
-def artifact_environment():
+def artifact_environment(logs_dir):
     environment = AsyncMock()
     environment.is_path_mounted = Mock(return_value=False)
     environment.exec.return_value = ExecResult(return_code=0)
+
+    async def download(source, target):
+        original = logs_dir / "sessions"
+        if original.is_dir():
+            shutil.copytree(original, target, dirs_exist_ok=True)
+        else:
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "counter-fixture.jsonl").write_text("{}\n")
+
+    environment.download_dir.side_effect = download
     return environment
 
 
@@ -116,7 +127,7 @@ async def test_session_reports_current_turn_usage_from_native_cumulative_totals(
         interaction_session_logs_dir=PurePosixPath("/logs/agent/sessions"),
         collect_interaction_usage=lambda: collected(populate),
     )
-    environment = artifact_environment()
+    environment = artifact_environment(tmp_path)
     session = PersistentACP(agent, environment)
     session.session_id = "one-session"
     session.request = AsyncMock(
@@ -160,7 +171,7 @@ async def test_failed_startup_keeps_original_error_if_cleanup_also_fails(
     ],
 )
 async def test_rejects_unrelated_or_incomplete_receipt(change, tmp_path):
-    environment = artifact_environment()
+    environment = artifact_environment(tmp_path)
     session = PersistentACP(
         SimpleNamespace(
             logs_dir=tmp_path,
@@ -373,7 +384,7 @@ async def test_failed_correlated_receipt_keeps_usage_without_double_counting(tmp
             interaction_session_logs_dir=PurePosixPath("/logs/agent/sessions"),
             collect_interaction_usage=lambda: collected(populate),
         ),
-        artifact_environment(),
+        artifact_environment(tmp_path),
     )
     session.request = AsyncMock(
         side_effect=[
