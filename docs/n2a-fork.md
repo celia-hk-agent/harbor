@@ -98,6 +98,9 @@ previously verified N2A Harbor fork and remain opt-in unless noted.
 | File under `src/harbor/` | Purpose | Verification |
 | --- | --- | --- |
 | `agents/base.py` | Public driver environment lookup with existing precedence | `test_persistent_acp.py` |
+| `agents/terminus_2/terminus_2.py` | Explicit stateless Responses option forwarded to Chat, default chaining preserved | `terminus_2/test_response_chaining.py` |
+| `llms/chat.py` | Omit previous_response_id when chaining is disabled and retain full local history | `llms/test_chat.py`, `llms/test_lite_llm.py` |
+| `utils/cumulative_usage.py` | Retain per-field and per-model cumulative baselines through gaps, preserve cost-basis semantics | `utils/test_cumulative_usage.py`, `test_usage_gaps.py` |
 | `agents/installed/base.py` | Public cumulative native usage collection without advancing CLI resume accounting | `test_interaction_usage.py` |
 | `agents/protocols/acp.py` | Public resident-session binding and failed-start cleanup | `test_persistent_acp.py` |
 | `agents/installed/hermes.py` | Native provider configuration, preinstalled/finite/persistent modes, correlated receipts, current-turn usage deltas | `test_hermes_cli.py`, `test_hermes_mcp.py`, `test_interaction.py`, `test_hermes_session.py` |
@@ -158,8 +161,8 @@ checked-out public Hermes SDK is fixed to
 `ca069e12239a2c8d13887ac9f983557d00bdcfd2` and selected with
 `HARBOR_TEST_HERMES_SOURCE` before pytest starts.
 
-The exact fork CI commands passed **757 tests**, with one Linux-only native
-watcher test skipped on macOS. The 53 added upgrade cases cover reserved UUIDs
+The exact fork CI commands passed **881 tests**, with one Linux-only native
+watcher test skipped on macOS. The 69 added upgrade cases cover reserved UUIDs
 for all three Trial classes, grading overrides, sleep-aware/zero deadlines,
 two-turn recording and failure with viewer reads, mounted/non-mounted final
 logs with live streaming disabled, per-turn web policy, usage deltas, pricing
@@ -180,9 +183,12 @@ The corrected candidate full run collected **18948 items: 18584 passed, 13 faile
 353 skipped**. Its failed node IDs exactly match all 13 unchanged-official
 baseline failures, with no additional failed node. The two final native
 OpenClaw JSONL cases and missing-summary collector repair were added after that
-full collection; the final 757-pass focused run covers the repaired method and
-all 53 upgrade regressions. Full results and the exact comparison are saved in
+full collection; the 757-pass focused run covered that repair and 53 upgrade
+regressions. Full results and the exact comparison are saved in
 `.audit/final-pytest-summary.json` and `.audit/upstream-upgrade-result.json`.
+The later gap-accounting and response-chaining repairs below are covered by the
+expanded 881-pass focused run, including all their affected wrapper/LLM tests;
+the recorded full run predates those repairs.
 
 Both full-project type checks report the same **30 diagnostics**: 29 unresolved
 optional imports (Fabric 13, harbor_atif2otel 2, Mosaic 4, Sky 1, Smol 4,
@@ -203,6 +209,45 @@ the caller's umask and the audit runner places the isolated uv first on PATH,
 matching CI and the official baseline. The two worker modules followed by all six
 affected upstream cases pass together (45 tests), with final umask 022. The full
 suite was rerun with these corrections; initial failure logs are retained.
+
+## Review repairs: missing usage and stateless Responses
+
+A cumulative receipt can temporarily omit one metric or an entire model. The
+shared tracker keeps each field's last known observation instead of replacing it
+with missing data. ACP, native Hermes resident and Hermes oneshot therefore
+report `10, unknown, 20` for cumulative observations `10, missing, 30`.
+Missing breakdowns use an empty model map with explicit missing-counter metadata;
+they are not zero-cost evidence or permission to backfill cumulative trajectory
+usage. Recovery metadata identifies intervals that include unobserved turns.
+Per-turn allocation inside that interval remains unknown.
+
+Native cost totals retain their own pricing basis. If model estimates were
+already reported during a native-cost gap, a later native total cannot report
+that estimate again. The tracker uses the added model estimate or leaves cost
+unknown, then remembers the newly observed native baseline. Missing models and
+model-cost fields keep their own last known baselines. An explicit native
+session-ID change resets all counters. Twelve tracker/wrapper regression cases
+cover gaps, partial reports, model versions, cost-source changes and session
+replacement. Loading the actual pre-fix classes reproduces the duplication in
+all three wrapper paths; the current classes pass the same tests.
+
+A separate real ordinary Harbor TB run exposed the new upstream Responses-chain
+behavior: after its first model reply, the ZDR endpoint rejected
+`previous_response_id`. `Terminus2Options.use_response_chaining` now exposes a
+public bool, defaulting to upstream's `True`. Set
+`--ak use_responses_api=true --ak use_response_chaining=false` for a stateless
+Responses endpoint. Chat then omits the response ID and LiteLLM sends full local
+history. This does not change `store`, retry failed provider requests, or replay
+tools. Local tests inspect the second actual aresponses request in both modes
+and verify Terminus kwargs reach the Chat constructed by run.
+
+The independent N2A-free wheel acceptance passed Oracle and then a real
+Terminus2 run of the same official `openssl-selfsigned-cert` task at
+`69671fbaac6d67a7ef0dfec016cc38a64ef7a77c`, with Responses enabled and chaining
+disabled. The latter completed two real model episodes, reward 1, valid reward
+and no exception. The original stateful ZDR failure is retained separately.
+Workspace verification owns those real-run artifacts and final installed-source
+hash attribution. The earlier 0.24 records below remain historical.
 
 ## Historical 0.24 Terminal-Bench acceptance
 

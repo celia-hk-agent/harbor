@@ -82,4 +82,9 @@ jobs:
           tests/unit/agents/installed/test_openclaw_interaction.py
           tests/unit/agents/installed/test_persistent_acp.py
           tests/unit/agents/installed/test_interaction_usage.py
+          tests/unit/agents/installed/test_usage_gaps.py
+          tests/unit/utils/test_cumulative_usage.py
           tests/unit/utils/test_private_exec.py
+          tests/unit/llms/test_chat.py
+          tests/unit/llms/test_lite_llm.py
+          tests/unit/agents/terminus_2/
