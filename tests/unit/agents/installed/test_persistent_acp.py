@@ -1,5 +1,6 @@
 """Resident interaction delegation and response correlation."""
 
+import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -16,6 +17,17 @@ def collected(populate):
     context = AgentContext(model_usage={})
     populate(context)
     return context
+
+
+@pytest.fixture(autouse=True)
+def preserve_worker_process_umask():
+    # serve() normally runs in its own process; these unit tests run it inline.
+    original = os.umask(0)
+    os.umask(original)
+    try:
+        yield
+    finally:
+        os.umask(original)
 
 
 @pytest.mark.asyncio
