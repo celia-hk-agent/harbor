@@ -56,8 +56,10 @@ def test_missing_fields_and_disappearing_models_preserve_independent_baselines()
     assert last.n_output_tokens == 4
     assert last.model_usage["v1"].n_input_tokens == 20
     assert last.model_usage["v2"].n_input_tokens == 0
-    assert last.cost_usd == pytest.approx(0.3)  # model delta, not overlapping native .5
-    assert sum(value.cost_usd for value in [first, middle, last]) == pytest.approx(0.6)
+    assert middle.cost_usd is None
+    assert middle.model_usage["v2"].cost_usd == pytest.approx(0.2)
+    assert last.cost_usd == pytest.approx(0.5)  # native interval since last known .1
+    assert first.cost_usd + last.cost_usd == pytest.approx(0.6)
 
 
 def test_native_cost_pricing_change_after_gap_uses_known_model_delta():

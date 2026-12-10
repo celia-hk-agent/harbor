@@ -55,7 +55,8 @@ class CumulativeUsageTracker:
         previous_models = previous.model_usage or {}
         current_models = cumulative.model_usage or {}
         retained_models = dict(previous_models)
-        for name in previous_models.keys() - current_models.keys():
+        missing_models = previous_models.keys() - current_models.keys()
+        for name in missing_models:
             for field in _FIELDS:
                 difference(None, None, f"model_usage.{name}.{field}")
         for name, usage in current_models.items():
@@ -76,7 +77,11 @@ class CumulativeUsageTracker:
         cost_from_model_usage = False
         if context.cost_usd is None:
             costs = [usage.cost_usd for usage in added_models.values()]
-            if costs and all(value is not None for value in costs):
+            if (
+                costs
+                and not missing_models
+                and all(value is not None for value in costs)
+            ):
                 context.cost_usd = sum(value for value in costs if value is not None)
                 cost_from_model_usage = True
         if cumulative.cost_usd is not None:
